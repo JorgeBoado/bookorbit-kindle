@@ -246,3 +246,85 @@ func TestLegacyLinkRequiresFullFileMatchAndRetainsOriginal(t *testing.T) {
 		})
 	}
 }
+
+func TestFlushAllBatchesAndKeepNewRevisions(t *testing.T) {
+	var batches []int
+	var s *Server
+	s = fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var req ReadingProgressWriteReq
+		if r.Method != "PUT" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			w.WriteHeader(400)
+			return
+		}
+		batches = append(batches, len(req.Writes))
+		if len(batches) == 1 {
+			// A page turn while batch one is in flight must supersede the queued snapshot.
+			if err := s.state.SaveProgress(&LocalProgress{FileID: 52, ProgressScope: s.cfg.Get().progressScope(), Page: 30, Dirty: true}); err != nil {
+				t.Error(err)
+			}
+		}
+		var resp ReadingProgressWriteResp
+		for _, write := range req.Writes {
+			if write.FileID == 52 {
+				t.Error("flushed an obsolete revision")
+			}
+			resp.Results = append(resp.Results, ReadingProgressWriteResult{FileID: write.FileID, Status: "saved"})
+		}
+		json.NewEncoder(w).Encode(resp)
+	})
+	scope := s.cfg.Get().progressScope()
+	for i := 1; i <= 53; i++ {
+		if err := s.state.SaveProgress(&LocalProgress{FileID: i, ProgressScope: scope, Page: 2, Dirty: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := s.flushDirtyProgress()
+	if err != nil || n != 52 || len(batches) != 3 || batches[0] != 25 || batches[1] != 25 || batches[2] != 2 {
+		t.Fatalf("synced %d batches %v err %v", n, batches, err)
+	}
+	if pending := s.state.DirtyProgressList(scope); len(pending) != 1 || pending[0].Page != 30 {
+		t.Fatal("lost the concurrent turn")
+	}
+}
+
+func TestIncompleteConflictKeepsPendingPage(t *testing.T) {
+	for _, payload := range []string{
+		`{"results":[{"fileId":11,"status":"superseded"}]}`,
+		`{"results":[{"fileId":11,"status":"superseded","progress":{"fileId":12,"text":{"page":8}}}]}`,
+	} {
+		s := fakeSyncServer(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, payload) })
+		w := saveTestPage(s, 7, "/api/sync/progress")
+		p, _ := s.state.GetProgress(11)
+		if !p.Dirty || p.Page != 7 || !bytes.Contains(w.Body.Bytes(), []byte("syncError")) {
+			t.Fatal("incomplete conflict erased the saved page")
+		}
+	}
+}
+
+func TestSyncUsesTextTimestampAndFileID(t *testing.T) {
+	for _, tc := range []struct {
+		name, stamp string
+		id, want    int
+	}{
+		{"new text one second later", "2026-12-01T10:00:01Z", 11, 8},
+		{"new narration only", "2026-12-01T09:00:00Z", 11, 7},
+		{"different file", "2026-12-01T11:00:00Z", 22, 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+				now := "2026-12-01T11:00:00Z"
+				page := 8
+				json.NewEncoder(w).Encode(ReadingProgressListResp{Items: []ReadingProgressEntry{{FileID: tc.id, UpdatedAt: &now, Text: ReadingTextPos{Page: &page, UpdatedAt: &tc.stamp}}}})
+			})
+			if err := s.state.SaveBookProgress(&LocalProgress{FileID: 11, Page: 7, UpdatedAt: "2026-12-01T10:00:00Z"}); err != nil {
+				t.Fatal(err)
+			}
+			w := httptest.NewRecorder()
+			s.handleSyncBook(w, httptest.NewRequest("GET", "/api/sync/book/11", nil), 11)
+			p, _ := s.state.GetProgress(11)
+			if p.Page != tc.want || tc.want == 8 && p.UpdatedAt != tc.stamp {
+				t.Fatalf("unexpected position %+v", p)
+			}
+		})
+	}
+}

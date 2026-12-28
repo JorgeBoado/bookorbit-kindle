@@ -385,7 +385,7 @@
     apiReq("POST", "/api/sync/flush", {}, function (err, res) {
       if (err) {
         syncTrouble=true;
-        if (notify) showToast("Sin conexión para sincronizar");
+        if (notify) showToast("No se pudo sincronizar. " + err, 4200);
         return;
       }
       syncTrouble=!!res.pendingSync;
@@ -1140,7 +1140,7 @@
             "Desactivada (el Kindle usa su salvapantallas normal)";
         });
       };
-      $("btn-cfg-sync").onclick = function () { if (!appState.online) reconnect(); else flushPendingSync(true); };
+      $("btn-cfg-sync").onclick = function () { flushPendingSync(true); };
       $("btn-cfg-cache").onclick = function () {
         apiReq("POST", "/api/cache/clear", {}, function () {
           showToast("Caché temporal limpiada");
@@ -1369,7 +1369,7 @@
   var batch = null;
 
   function beginReading(book) {
-    reading = { book: book, marks: [], started: 0, seconds: 0, turns: 0, serial: 0 };
+    reading = { book: book, moved: false, marks: [], started: 0, seconds: 0, turns: 0, serial: 0 };
     requestMarks(null, false);
   }
 
@@ -1692,12 +1692,14 @@
   }
 
   function closeEpubReader(afterSave) {
+    // A quick look at a book must not replace a newer remote position.
+    var save = !reading || reading.moved || typeof afterSave === "function";
     endReading();
     if (epubState.syncTimer) {
       clearTimeout(epubState.syncTimer);
       epubState.syncTimer = null;
     }
-    if (epubState.book && epubState.meta) saveEpubProgress(true,false,afterSave);
+    if (save && epubState.book && epubState.meta) saveEpubProgress(true,false,afterSave);
     epubState.chapterRequest++;
     setReaderMode(null);
     readerFullscreen(false);
@@ -2014,6 +2016,7 @@
   }
 
   function scheduleEpubSave(immediate) {
+    if (reading) reading.moved = true;
     if (epubState.syncTimer) clearTimeout(epubState.syncTimer);
     if (immediate) {
       saveEpubProgress(true);
@@ -2041,6 +2044,7 @@
     }, function (err, res) {
       if(typeof afterSave==="function")afterSave(err,res);
       if (appState.readerMode !== "epub" || requestSerial !== progressRequestSerial) return;
+      if (reading && pushRemote && !err && res && res.savedLocal) reading.moved = false;
       var label = progressSyncLabel(err, res, pushRemote);
       epubState.lastSyncLabel = label;
       updateEpubFooter();
@@ -2185,12 +2189,14 @@
   }
 
   function closePdfReader(afterSave) {
+    // A quick look at a book must not replace a newer remote position.
+    var save = !reading || reading.moved || typeof afterSave === "function";
     endReading();
     if (pdfState.syncTimer) {
       clearTimeout(pdfState.syncTimer);
       pdfState.syncTimer = null;
     }
-    if (pdfState.book && pdfState.meta) savePdfProgress(true,false,afterSave);
+    if (save && pdfState.book && pdfState.meta) savePdfProgress(true,false,afterSave);
     setReaderMode(null);
     readerFullscreen(false);
     $("pdf-view").className = "reader-shell hidden";
@@ -2242,6 +2248,7 @@
   }
 
   function schedulePdfSave(immediate) {
+    if (reading) reading.moved = true;
     if (pdfState.syncTimer) clearTimeout(pdfState.syncTimer);
     if (immediate) { savePdfProgress(true); return; }
     savePdfProgress(false);
@@ -2262,6 +2269,7 @@
     }, function (err, res) {
       if(typeof afterSave==="function")afterSave(err,res);
       if (appState.readerMode !== "pdf" || requestSerial !== progressRequestSerial) return;
+      if (reading && pushRemote && !err && res && res.savedLocal) reading.moved = false;
       var label = progressSyncLabel(err, res, pushRemote);
       pdfState.lastSyncLabel = label;
       updatePdfFooter();
@@ -2431,7 +2439,7 @@
       else openBookModal(last, true);
     };
     $("btn-view-toggle").onclick = toggleViewMode;
-    $("btn-sync-top").onclick = function () { if (!appState.online) reconnect(); else flushPendingSync(true); };
+    $("btn-sync-top").onclick = function () { flushPendingSync(true); };
     $("btn-settings-top").onclick = renderSettingsView;
 
     var tabs = $("main-tabs").getElementsByClassName("nav-item");

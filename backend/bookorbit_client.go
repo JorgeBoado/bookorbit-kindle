@@ -588,6 +588,9 @@ func (c *BookOrbitClient) GetReadingProgress(fileID int) (*ReadingProgressEntry,
 	if len(resp.Items) == 0 {
 		return nil, nil
 	}
+	if len(resp.Items) != 1 || resp.Items[0].FileID != fileID {
+		return nil, errors.New("respuesta de progreso para otro archivo")
+	}
 	return &resp.Items[0], nil
 }
 

@@ -15,7 +15,7 @@ vm.runInNewContext(source.replace(init, `
   showToast = function(msg) { notices.push(msg); };
   setActiveTab = updateSyncBadge = function() {};
   appState.tab = "downloads";
-  globalThis.reader = {setupKindleChrome,appState,epubState,openEpubReader,openPdfReader, closePdfReader, pdfState, flushPendingSync};
+  globalThis.reader = {openReader,closeReaderIfOpen,setupKindleChrome,appState,epubState,openEpubReader,openPdfReader, closePdfReader, pdfState, flushPendingSync};
 `), context);
 const reader = context.reader;
 reader.pdfState.meta = {pageCount: 90};
@@ -84,3 +84,15 @@ for (const mode of ["epub", "pdf"]) {
   assert.equal(requests.length,0);
 }
 console.log("Kindle X returns to BookOrbit with progress saved, then restores system close");
+for (const format of ["epub","pdf"]) {
+  reader.openReader({id:9,fileId:12,format});
+  const marks=requests.shift(), meta=requests.shift();
+  assert.match(marks.url,/marks/);
+  assert.match(meta.url,/meta/);
+  const state = format==="epub" ? reader.epubState : reader.pdfState;
+  state.meta = {};
+  if (format==="epub") state.chapterData={startPct:0,endPct:50};
+  reader.closeReaderIfOpen();
+  assert.equal(requests.length,0,"opening and immediately closing must not overwrite remote progress");
+}
+console.log("Unchanged EPUB and PDF positions survive closing during sync");

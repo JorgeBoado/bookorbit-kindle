@@ -860,6 +860,25 @@ func parseTimeSafe(iso string) time.Time {
 	return t
 }
 
+// A narration update may move the overall timestamp without moving the text.
+// Older servers only expose the timestamp of the entire entry.
+func (entry ReadingProgressEntry) textTime() time.Time {
+	if entry.Text.UpdatedAt != nil {
+		if stamp := parseTimeSafe(*entry.Text.UpdatedAt); !stamp.IsZero() {
+			return stamp
+		}
+	}
+	if entry.UpdatedAt != nil {
+		return parseTimeSafe(*entry.UpdatedAt)
+	}
+	return time.Time{}
+}
+
+func (entry ReadingProgressEntry) hasPosition() bool {
+	return entry.Percentage > 0 || entry.Text.Page != nil && *entry.Text.Page > 0 ||
+		entry.Text.CFI != nil && *entry.Text.CFI != ""
+}
+
 func (s *Server) applyRemoteToLocal(lb *LocalBook, remote *ReadingProgressEntry) *LocalProgress {
 	lp := &LocalProgress{
 		ProgressScope: lb.ProgressScope,
@@ -870,8 +889,8 @@ func (s *Server) applyRemoteToLocal(lb *LocalBook, remote *ReadingProgressEntry)
 		Dirty:         false,
 		LastSyncedAt:  time.Now().UTC().Format(time.RFC3339),
 	}
-	if remote.UpdatedAt != nil {
-		lp.UpdatedAt = *remote.UpdatedAt
+	if stamp := remote.textTime(); !stamp.IsZero() {
+		lp.UpdatedAt = stamp.UTC().Format(time.RFC3339Nano)
 	} else {
 		lp.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
@@ -942,8 +961,8 @@ func (s *Server) handleSyncBook(w http.ResponseWriter, r *http.Request, fileID i
 
 	// If local is dirty and newer than remote, push local first
 	remoteTime := time.Time{}
-	if remote != nil && remote.UpdatedAt != nil {
-		remoteTime = parseTimeSafe(*remote.UpdatedAt)
+	if remote != nil {
+		remoteTime = remote.textTime()
 	}
 	localTime := time.Time{}
 	if hasLocal && local != nil {
@@ -971,8 +990,8 @@ func (s *Server) handleSyncBook(w http.ResponseWriter, r *http.Request, fileID i
 	}
 
 	// Check if remote has meaningful progress newer than local
-	if remote != nil && (remote.Percentage > 0 || (remote.Text.Page != nil && *remote.Text.Page > 1) || (remote.Text.CFI != nil && *remote.Text.CFI != "")) {
-		if !hasLocal || remoteTime.After(localTime.Add(2*time.Second)) {
+	if remote != nil && remote.hasPosition() {
+		if !hasLocal || remoteTime.After(localTime) {
 			merged := s.applyRemoteToLocal(lb, remote)
 			applied, err := s.state.ReplaceProgressIfCurrent(local, merged)
 			if err != nil {
@@ -1042,16 +1061,22 @@ func (s *Server) buildWrite(lp *LocalProgress) ReadingProgressWrite {
 // applyProgressResult never clears a revision on a missing or unrecognised
 // response. For conflicts, the server position is subject to the same guard.
 func (s *Server) applyProgressResult(sent *LocalProgress, result ReadingProgressWriteResult) (bool, error) {
-	if result.FileID != sent.FileID {
+	if result.FileID != sent.FileID || result.Progress.FileID != 0 && result.Progress.FileID != sent.FileID {
 		return false, fmt.Errorf("respuesta de sincronización para otro archivo")
 	}
 	switch result.Status {
 	case "saved":
 		done := *sent
 		done.Dirty = false
+		if stamp := result.Progress.textTime(); !stamp.IsZero() {
+			done.UpdatedAt = stamp.UTC().Format(time.RFC3339Nano)
+		}
 		done.LastSyncedAt = time.Now().UTC().Format(time.RFC3339)
 		return s.state.ReplaceProgressIfCurrent(sent, &done)
 	case "superseded":
+		if result.Progress.FileID != sent.FileID || !result.Progress.hasPosition() {
+			return false, errors.New("BookOrbit no devolvió una posición de lectura válida")
+		}
 		lb, ok := s.state.GetLocalBook(sent.FileID)
 		if !ok || lb.ProgressScope != sent.ProgressScope {
 			return false, fmt.Errorf("no se pudo recuperar el progreso remoto del archivo %d", sent.FileID)
@@ -1088,21 +1113,47 @@ func (s *Server) pushOneProgress(lp *LocalProgress) (*ReadingProgressWriteResult
 }
 
 func (s *Server) flushDirtyProgress() (int, error) {
+	// Drain one finite snapshot, yielding between requests so account changes
+	// and newer page turns can supersede pending work.
+	const maxWrites = 25
+	scope := s.cfg.Get().progressScope()
+	dirty := s.state.DirtyProgressList(scope)
+	sort.Slice(dirty, func(i, j int) bool { return dirty[i].FileID < dirty[j].FileID })
+	total := 0
+	var errs []error
+	for len(dirty) > 0 {
+		size := min(len(dirty), maxWrites)
+		n, err := s.flushProgressBatch(scope, dirty[:size])
+		total += n
+		if err != nil {
+			errs = append(errs, err)
+			if n == 0 {
+				break
+			}
+		}
+		dirty = dirty[size:]
+	}
+	return total, errors.Join(errs...)
+}
+
+func (s *Server) flushProgressBatch(scope string, dirty []*LocalProgress) (int, error) {
 	s.syncWriteMu.Lock()
 	defer s.syncWriteMu.Unlock()
-
-	dirty := s.state.DirtyProgressList(s.cfg.Get().progressScope())
-	if len(dirty) == 0 {
-		return 0, nil
+	if scope == "" || s.cfg.Get().progressScope() != scope {
+		return 0, errors.New("cambió la cuenta de lectura")
 	}
 	writes := make([]ReadingProgressWrite, 0, len(dirty))
 	sent := make(map[int]*LocalProgress)
 	for _, lp := range dirty {
+		current, ok := s.state.GetScopedProgress(scope, lp.FileID)
+		if !ok || *current != *lp {
+			continue
+		}
 		writes = append(writes, s.buildWrite(lp))
 		sent[lp.FileID] = lp
-		if len(writes) >= 25 {
-			break
-		}
+	}
+	if len(writes) == 0 {
+		return 0, nil
 	}
 	resp, err := s.client.PutReadingProgress(writes)
 	if err != nil {
