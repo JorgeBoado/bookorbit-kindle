@@ -134,15 +134,25 @@
       callback = null;
       once(err, data);
     };
-    var xhr = new XMLHttpRequest();
-    xhr.open(method, API_BASE + path, true);
-    if (LOCAL_SESSION) xhr.setRequestHeader("X-BookOrbit-Session", LOCAL_SESSION);
-    if (body !== null && body !== undefined) {
-      xhr.setRequestHeader("Content-Type", "application/json");
+    var xhr;
+    try {
+      xhr = new XMLHttpRequest();
+      xhr.open(method, API_BASE + path, true);
+      if (LOCAL_SESSION) xhr.setRequestHeader("X-BookOrbit-Session", LOCAL_SESSION);
+      if (body !== null && body !== undefined) {
+        xhr.setRequestHeader("Content-Type", "application/json");
+      }
+    } catch (e) {
+      cb("No se pudo iniciar la conexión con bookorbitd local");
+      return;
     }
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
       if (!xhr.status) { cb("No se pudo conectar con bookorbitd local"); return; }
+      if (xhr.status === 403 && /^local reader session required\s*$/.test(xhr.responseText)) {
+        cb("La sesión local del Kindle ha cambiado. Cierra y vuelve a abrir BookOrbit desde la biblioteca.");
+        return;
+      }
       var data = null;
       try {
         data = xhr.status === 204 ? {} : JSON.parse(xhr.responseText);
@@ -164,7 +174,11 @@
     xhr.onerror = function () {
       cb("No se pudo conectar con bookorbitd local");
     };
-    xhr.send(body !== null && body !== undefined ? JSON.stringify(body) : null);
+    try {
+      xhr.send(body !== null && body !== undefined ? JSON.stringify(body) : null);
+    } catch (e) {
+      cb("No se pudo conectar con bookorbitd local");
+    }
   }
 
   function coverHtml(book) {
