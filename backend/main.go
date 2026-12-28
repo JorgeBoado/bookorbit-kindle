@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -25,6 +26,11 @@ func main() {
 		log.Fatalf("cannot load local session: %v", err)
 	}
 
+	// Only the process owning the listener should change the screensaver.
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatalf("server error: %v", err)
+	}
 	_ = os.MkdirAll(*dataDir, 0755)
 	_ = os.MkdirAll(*cacheDir, 0755)
 
@@ -48,7 +54,6 @@ func main() {
 
 	// Best-effort sync flush & lockscreen watcher on startup
 	go srv.flushDirtyProgress()
-	lockscreen.StartIfEnabled()
 
 	// Restore stock Kindle Blanket screensaver on graceful shutdown
 	sigCh := make(chan os.Signal, 1)
@@ -58,6 +63,8 @@ func main() {
 		lockscreen.Disable()
 		os.Exit(0)
 	}()
+
+	lockscreen.StartIfEnabled()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/update", srv.handleUpdate)
@@ -136,8 +143,9 @@ func main() {
 	}
 
 	handler := restrictLocalAPI(mux, session)
-	log.Printf("bookorbitd listening on %s (data=%s, cache=%s)", *addr, *dataDir, *cacheDir)
-	if err := http.ListenAndServe(*addr, handler); err != nil {
+	log.Printf("bookorbitd listening on %s (data=%s, cache=%s)", listener.Addr(), *dataDir, *cacheDir)
+	if err := http.Serve(listener, handler); err != nil {
+		lockscreen.Disable()
 		log.Fatalf("server error: %v", err)
 	}
 }

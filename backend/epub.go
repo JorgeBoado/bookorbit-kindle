@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -12,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"golang.org/x/net/html"
 )
 
 type EpubTOCItem struct {
@@ -23,6 +26,7 @@ type EpubTOCItem struct {
 }
 
 type EpubSpineItem struct {
+	CFIStep  int     `json:"cfiStep"` // itemref position in the original package
 	Index    int     `json:"index"`
 	ID       string  `json:"id"`
 	Href     string  `json:"href"`
@@ -33,12 +37,13 @@ type EpubSpineItem struct {
 }
 
 type EpubMeta struct {
-	FileID     int             `json:"fileId"`
-	Title      string          `json:"title"`
-	Author     string          `json:"author"`
-	Spine      []EpubSpineItem `json:"spine"`
-	TOC        []EpubTOCItem   `json:"toc"`
-	TotalChars int             `json:"totalChars"`
+	LinearCount int             `json:"linearCount"` // optional sections follow the reading order
+	FileID      int             `json:"fileId"`
+	Title       string          `json:"title"`
+	Author      string          `json:"author"`
+	Spine       []EpubSpineItem `json:"spine"`
+	TOC         []EpubTOCItem   `json:"toc"`
+	TotalChars  int             `json:"totalChars"`
 }
 
 type openedEpub struct {
@@ -64,7 +69,17 @@ func NewEpubManager() *EpubManager {
 func (m *EpubManager) Evict(fileID int) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.evictLocked(fileID)
+}
+
+func (m *EpubManager) evictLocked(fileID int) {
 	if ep, ok := m.cache[fileID]; ok {
+		for i, id := range m.order {
+			if id == fileID {
+				m.order = append(m.order[:i], m.order[i+1:]...)
+				break
+			}
+		}
 		_ = ep.zr.Close()
 		delete(m.cache, fileID)
 	}
@@ -81,13 +96,9 @@ func (m *EpubManager) Open(fileID int, filePath string) (*openedEpub, error) {
 		return nil, err
 	}
 	// Keep at most 4 EPUB zip handles open to save Kindle RAM
+	m.evictLocked(fileID)
 	if len(m.order) >= 4 {
-		oldest := m.order[0]
-		m.order = m.order[1:]
-		if old, ok := m.cache[oldest]; ok {
-			_ = old.zr.Close()
-			delete(m.cache, oldest)
-		}
+		m.evictLocked(m.order[0])
 	}
 	m.cache[fileID] = ep
 	m.order = append(m.order, fileID)
@@ -141,12 +152,20 @@ type ncxPoint struct {
 }
 
 func readZipFile(zf *zip.File) ([]byte, error) {
+	const maxEntry = 32 << 20
+	if zf.UncompressedSize64 > maxEntry {
+		return nil, fmt.Errorf("la sección supera el límite de 32 MiB del lector")
+	}
 	rc, err := zf.Open()
 	if err != nil {
 		return nil, err
 	}
 	defer rc.Close()
-	return io.ReadAll(io.LimitReader(rc, 32*1024*1024))
+	data, err := io.ReadAll(io.LimitReader(rc, maxEntry+1))
+	if len(data) > maxEntry {
+		return nil, fmt.Errorf("la sección supera el límite de 32 MiB del lector")
+	}
+	return data, err
 }
 
 func resolveEpubPath(baseDir, rel string) string {
@@ -246,7 +265,7 @@ func parseEpub(fileID int, filePath string) (*openedEpub, error) {
 	for _, it := range pkg.Manifest.Items {
 		full := resolveEpubPath(opfDir, it.Href)
 		manifest[it.ID] = manItem{href: full, mediaType: it.MediaType, properties: it.Properties}
-		if strings.Contains(" "+it.Properties+" ", " nav ") {
+		if strings.Contains(" "+strings.Join(strings.Fields(it.Properties), " ")+" ", " nav ") {
 			navHref = full
 		}
 		if it.MediaType == "application/x-dtbncx+xml" || strings.HasSuffix(strings.ToLower(it.Href), ".ncx") {
@@ -262,36 +281,47 @@ func parseEpub(fileID int, filePath string) (*openedEpub, error) {
 	// 2. Build spine & text weights
 	hrefToSpine := make(map[string]int)
 	spine := make([]EpubSpineItem, 0, len(pkg.Spine.Itemrefs))
-	totalChars := 0
-	for _, ref := range pkg.Spine.Itemrefs {
-		if strings.EqualFold(ref.Linear, "no") {
-			continue
-		}
+	// Keep the familiar chapter indexes for existing Kindle progress. Notes
+	// are linkable after the main spine, but never interrupt page turns.
+	var notes []EpubSpineItem
+	for i, ref := range pkg.Spine.Itemrefs {
 		mi, ok := manifest[ref.IDRef]
-		if !ok {
+		if !ok || byName[mi.href] == nil {
 			continue
 		}
-		w := 500
-		if zf, ok := byName[mi.href]; ok {
-			if b, err := readZipFile(zf); err == nil {
-				w = estimateTextWeight(b)
-			}
+		item := EpubSpineItem{ID: ref.IDRef, Href: mi.href, CFIStep: 2 * (i + 1)}
+		if strings.EqualFold(ref.Linear, "no") {
+			notes = append(notes, item)
+		} else {
+			spine = append(spine, item)
 		}
-		idx := len(spine)
-		hrefToSpine[mi.href] = idx
-		spine = append(spine, EpubSpineItem{
-			Index:  idx,
-			ID:     ref.IDRef,
-			Href:   mi.href,
-			Weight: w,
-		})
-		totalChars += w
 	}
-	if totalChars == 0 {
-		totalChars = 1
+	if len(spine) == 0 {
+		spine, notes = notes, nil
 	}
+	if len(spine) == 0 {
+		zr.Close()
+		return nil, fmt.Errorf("el EPUB no contiene capítulos disponibles")
+	}
+	linearCount := len(spine)
+	totalChars := 0
+	for i := range spine {
+		b, err := readZipFile(byName[spine[i].Href])
+		if err != nil {
+			zr.Close()
+			return nil, fmt.Errorf("no se pudo leer el capítulo %d: %w", i+1, err)
+		}
+		spine[i].Weight = estimateTextWeight(b)
+		totalChars += spine[i].Weight
+	}
+	spine = append(spine, notes...)
 	cum := 0
 	for i := range spine {
+		spine[i].Index = i
+		hrefToSpine[spine[i].Href] = i
+		if i >= linearCount {
+			continue
+		}
 		spine[i].StartPct = float64(cum) * 100.0 / float64(totalChars)
 		cum += spine[i].Weight
 		spine[i].EndPct = float64(cum) * 100.0 / float64(totalChars)
@@ -326,7 +356,7 @@ func parseEpub(fileID int, filePath string) (*openedEpub, error) {
 		}
 	}
 	if len(toc) == 0 {
-		for _, sp := range spine {
+		for _, sp := range spine[:linearCount] {
 			toc = append(toc, EpubTOCItem{
 				Title:      sp.Title,
 				Href:       sp.Href,
@@ -351,12 +381,13 @@ func parseEpub(fileID int, filePath string) (*openedEpub, error) {
 		zr:       zr,
 		byName:   byName,
 		meta: EpubMeta{
-			FileID:     fileID,
-			Title:      title,
-			Author:     author,
-			Spine:      spine,
-			TOC:        toc,
-			TotalChars: totalChars,
+			LinearCount: linearCount,
+			FileID:      fileID,
+			Title:       title,
+			Author:      author,
+			Spine:       spine,
+			TOC:         toc,
+			TotalChars:  totalChars,
 		},
 	}, nil
 }
@@ -384,10 +415,7 @@ func parseNcxTOC(b []byte, ncxDir string, hrefToSpine map[string]int) []EpubTOCI
 			h, frag := splitHrefFrag(p.Content.Src)
 			full := resolveEpubPath(ncxDir, h)
 			spIdx, ok := hrefToSpine[full]
-			if !ok {
-				spIdx = 0
-			}
-			if label != "" {
+			if ok && label != "" {
 				out = append(out, EpubTOCItem{
 					Title:      label,
 					Href:       full,
@@ -405,43 +433,66 @@ func parseNcxTOC(b []byte, ncxDir string, hrefToSpine map[string]int) []EpubTOCI
 	return out
 }
 
-var navAnchorRe = regexp.MustCompile(`(?is)<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>`)
-
 func parseNavTOC(b []byte, navDir string, hrefToSpine map[string]int) []EpubTOCItem {
-	s := string(b)
-	// Narrow to <nav ... toc ...>...</nav> if present
-	navRe := regexp.MustCompile(`(?is)<nav\b[^>]*epub:type\s*=\s*["'][^"']*toc[^"']*["'][^>]*>(.*?)</nav>`)
-	if m := navRe.FindStringSubmatch(s); len(m) > 1 {
-		s = m[1]
-	} else {
-		navAny := regexp.MustCompile(`(?is)<nav\b[^>]*>(.*?)</nav>`)
-		if m := navAny.FindStringSubmatch(s); len(m) > 1 {
-			s = m[1]
-		}
+	root, err := html.Parse(bytes.NewReader(b))
+	if err != nil {
+		return nil
 	}
-	if navDir == "." {
-		navDir = ""
-	}
-	var out []EpubTOCItem
-	matches := navAnchorRe.FindAllStringSubmatch(s, -1)
-	for _, m := range matches {
-		h, frag := splitHrefFrag(m[1])
-		label := spaceCollapseRe.ReplaceAllString(strings.TrimSpace(tagStripRe.ReplaceAllString(m[2], " ")), " ")
-		if label == "" {
+	// Prefer the actual table of contents over landmarks or the page list.
+	var first, toc *html.Node
+	for n := range root.Descendants() {
+		if n.Type != html.ElementNode || n.Data != "nav" {
 			continue
 		}
-		full := resolveEpubPath(navDir, h)
+		if first == nil {
+			first = n
+		}
+		for _, a := range n.Attr {
+			if (a.Key == "epub:type" && strings.Contains(" "+strings.Join(strings.Fields(a.Val), " ")+" ", " toc ")) ||
+				(a.Key == "role" && a.Val == "doc-toc") {
+				toc = n
+			}
+		}
+		if toc != nil {
+			break
+		}
+	}
+	if toc != nil {
+		root = toc
+	} else if first != nil {
+		root = first
+	}
+	var out []EpubTOCItem
+	for n := range root.Descendants() {
+		if n.Type != html.ElementNode || n.Data != "a" {
+			continue
+		}
+		u, ok := localEPUBReference(epubAttr(html.Token{Attr: n.Attr}, "href"))
+		if !ok {
+			continue
+		}
+		full := resolveEpubPath(navDir, u.EscapedPath())
 		spIdx, ok := hrefToSpine[full]
 		if !ok {
 			continue
 		}
-		out = append(out, EpubTOCItem{
-			Title:      label,
-			Href:       full,
-			SpineIndex: spIdx,
-			Fragment:   frag,
-			Level:      0,
-		})
+		var label strings.Builder
+		for child := range n.Descendants() {
+			if child.Type == html.TextNode {
+				label.WriteString(child.Data)
+			}
+		}
+		title := strings.Join(strings.Fields(label.String()), " ")
+		if title == "" {
+			continue
+		}
+		depth := 0
+		for p := n.Parent; p != nil && p != root; p = p.Parent {
+			if p.Data == "ol" || p.Data == "ul" {
+				depth++
+			}
+		}
+		out = append(out, EpubTOCItem{Title: title, Href: full, SpineIndex: spIdx, Fragment: u.EscapedFragment(), Level: max(0, depth-1)})
 	}
 	return out
 }
@@ -526,7 +577,7 @@ func ParseSpineFromCFI(cfi string) (int, bool) {
 		return 0, false
 	}
 	step, err := strconv.Atoi(m[1])
-	if err != nil || step < 2 {
+	if err != nil || step < 2 || step%2 != 0 {
 		return 0, false
 	}
 	return (step / 2) - 1, true
@@ -537,14 +588,21 @@ func (ep *openedEpub) ResolvePosition(cfi string, pct float64) (int, float64) {
 	if len(ep.meta.Spine) == 0 {
 		return 0, 0
 	}
-	if idx, ok := ParseSpineFromCFI(cfi); ok && idx >= 0 && idx < len(ep.meta.Spine) {
-		sp := ep.meta.Spine[idx]
-		span := sp.EndPct - sp.StartPct
-		frac := 0.0
-		if span > 0 && pct >= sp.StartPct && pct <= sp.EndPct {
-			frac = (pct - sp.StartPct) / span
+	if original, ok := ParseSpineFromCFI(cfi); ok {
+		for i, sp := range ep.meta.Spine {
+			step := sp.CFIStep
+			if step == 0 {
+				step = 2 * (i + 1)
+			}
+			if step != 2*(original+1) {
+				continue
+			}
+			span := sp.EndPct - sp.StartPct
+			if span > 0 && pct >= sp.StartPct && pct <= sp.EndPct {
+				return i, clamp01((pct - sp.StartPct) / span)
+			}
+			return i, 0
 		}
-		return idx, clamp01(frac)
 	}
 	// Fallback: locate spine item covering pct
 	if pct < 0 {

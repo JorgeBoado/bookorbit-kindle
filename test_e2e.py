@@ -4,14 +4,15 @@ import json
 import os
 import shutil
 import subprocess
-import sys
+import re
+import select
 import tempfile
 import time
 import urllib.request
 import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DIST = os.path.join(ROOT, "dist")
+DIST = os.environ.get("BOOKORBIT_DIST", os.path.join(ROOT, "dist"))
 
 
 def make_sample_epub(path: str):
@@ -58,7 +59,7 @@ def make_sample_epub(path: str):
 def make_sample_pdf(path: str):
     # Minimal valid 2-page PDF
     objects = []
-    objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>\nendobj\n")
     objects.append(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n")
     objects.append(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n")
     stream1 = b"BT /F1 24 Tf 100 700 Td (BookOrbit Kindle PDF Page 1) Tj ET"
@@ -67,6 +68,10 @@ def make_sample_pdf(path: str):
     stream2 = b"BT /F1 24 Tf 100 700 Td (BookOrbit Kindle PDF Page 2) Tj ET"
     objects.append(f"6 0 obj\n<< /Length {len(stream2)} >>\nstream\n".encode() + stream2 + b"\nendstream\nendobj\n")
     objects.append(b"7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+
+    objects.append(b"8 0 obj\n<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 2 >>\nendobj\n")
+    objects.append(b"9 0 obj\n<< /Title (Part One) /Parent 8 0 R /Dest [3 0 R /Fit] /First 10 0 R /Last 10 0 R /Count 1 >>\nendobj\n")
+    objects.append(b'10 0 obj\n<< /Title (Appendix "A") /Parent 9 0 R /Dest [5 0 R /Fit] >>\nendobj\n')
 
     out = bytearray(b"%PDF-1.4\n")
     offsets = [0]
@@ -85,6 +90,31 @@ def make_sample_pdf(path: str):
 def get_json(url: str):
     with urllib.request.urlopen(url, timeout=15) as r:
         return json.loads(r.read().decode("utf-8"))
+
+
+def daemon_endpoint(proc):
+    """Use only the daemon we started, even if a separate test is running."""
+    deadline = time.monotonic() + 15
+    output = bytearray()
+    while time.monotonic() < deadline:
+        if not select.select([proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+            break
+        chunk = os.read(proc.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        output.extend(chunk)
+        match = re.search(rb"bookorbitd listening on (127\.0\.0\.1:[0-9]+) ", output)
+        if match:
+            return "http://" + match[1].decode("ascii")
+    raise RuntimeError("ARMv7 bookorbitd did not start: " + output.decode(errors="replace")[-500:])
+
+
+def post_json(url, payload):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    return get_json(req)
 
 
 def main():
@@ -125,7 +155,7 @@ def main():
     # 1. Test ARMv7 binary directly under qemu-arm-static!
     cmd = [
         "qemu-arm-static", arm_bin,
-        "-addr", "127.0.0.1:14242",
+        "-addr", "127.0.0.1:0",
         "-data", data_dir,
         "-cache", cache_dir,
         "-mupdf", mupdf_dir,
@@ -133,23 +163,21 @@ def main():
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        base = "http://127.0.0.1:14242"
-        for _ in range(30):
-            try:
-                h = get_json(base + "/api/health")
-                if h.get("ok"):
-                    break
-            except Exception:
-                time.sleep(0.2)
-        else:
-            raise RuntimeError("ARMv7 bookorbitd did not start in time")
-
+        base = daemon_endpoint(proc)
+        h = get_json(base + "/api/health")
+        assert h["ok"] and h["downloads"] == 2, h
         print("[PASS] ARMv7 bookorbitd /api/health:", h)
 
         # Verify default serverUrl is empty (no hardcoded personal server)
         cfg = get_json(base + "/api/config")
         assert cfg["serverUrl"] == "", cfg
         print("[PASS] Default config serverUrl is clean/empty")
+        post_json(base + "/api/reader-prefs", {"fontSize": 54, "night": True})
+        post_json(base + "/api/reader-prefs", {"viewMode": "list"})
+        reader = get_json(base + "/api/config")["reader"]
+        assert reader["viewMode"] == "list" and reader["fontSize"] == 54 and reader["night"], reader
+        assert reader["pdfDpi"] == cfg["reader"]["pdfDpi"]
+        print("[PASS] Independent catalog, EPUB and PDF preferences preserved")
 
         # Verify UI assets served
         with urllib.request.urlopen(base + "/index.html", timeout=5) as r:
@@ -173,6 +201,11 @@ def main():
         # Verify ARMv7 mutool PDF meta & grayscale PNG render + auto-crop!
         pm = get_json(base + "/api/local/202/pdf/meta")
         assert pm["meta"]["pageCount"] == 2, pm
+        assert pm["meta"]["toc"] == [
+            {"title": "Part One", "page": 1, "level": 0},
+            {"title": 'Appendix "A"', "page": 2, "level": 1},
+        ], pm
+        print("[PASS] ARMv7 PDF nested outline and escaped titles")
         with urllib.request.urlopen(base + "/api/local/202/pdf/page/1?dpi=150&crop=1", timeout=20) as r:
             png = r.read()
             assert png[:8] == b"\x89PNG\r\n\x1a\n", "not a valid PNG"
@@ -196,6 +229,15 @@ def main():
             assert json.load(f)["progress"]["101"]["dirty"] is True
         print("[PASS] Legacy progress is saved locally, not added to an account queue")
 
+        assert post_json(base + "/api/cache/clear", {})["ok"]
+        downloads = get_json(base + "/api/downloads")["items"]
+        assert sorted(b["fileId"] for b in downloads) == [101, 202]
+        assert all(b["localOnly"] for b in downloads)
+        assert not os.path.exists(os.path.join(cache_dir, "pdf"))
+        assert get_json(base + "/api/local/101/epub/meta")["progress"] == restored
+        assert get_json(base + "/api/local/202/pdf/meta")["meta"]["pageCount"] == 2
+        print("[PASS] Clearing the PDF cache kept both downloads and EPUB progress")
+
         ls = get_json(base + "/api/lockscreen")
         assert "enabled" in ls and "supported" in ls, ls
         print("[PASS] Lockscreen status endpoint verified:", ls)
@@ -205,8 +247,10 @@ def main():
         proc.terminate()
         try:
             proc.wait(timeout=3)
-        except Exception:
+        except subprocess.TimeoutExpired:
             proc.kill()
+            proc.wait()
+        proc.stdout.close()
         shutil.rmtree(tmp, ignore_errors=True)
 
 

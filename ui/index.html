@@ -96,7 +96,12 @@
         <div class="progress-bar"><div id="detail-dl-fill" class="progress-fill"></div></div>
         <div id="detail-dl-text" class="dl-text">Descargando...</div>
       </div>
-      <div class="detail-actions">
+      <div id="delete-confirm" class="hidden">
+        <p>¿Eliminar la copia del Kindle? Se conservan el libro del servidor, tus marcas y el progreso.</p>
+        <button id="delete-cancel" class="btn btn-outline btn-sm">Cancelar</button>
+        <button id="delete-confirm-btn" class="btn btn-primary btn-sm">Eliminar copia local</button>
+      </div>
+      <div id="detail-actions" class="detail-actions">
         <div class="detail-main-actions">
           <div><button id="detail-primary-btn" class="btn btn-primary btn-lg btn-block">Descargar y leer</button></div>
           <div class="detail-link-cell">
@@ -223,6 +228,7 @@
       <div id="pdf-loading" class="pdf-loading hidden">Renderizando página...</div>
     </div>
 
+    <button id="pdf-retry" class="pdf-loading hidden"></button>
     <div id="pdf-tap-left" class="tap-zone tap-left"></div>
     <div id="pdf-tap-center" class="tap-zone tap-center"></div>
     <div id="pdf-tap-right" class="tap-zone tap-right"></div>

@@ -196,3 +196,88 @@ func TestRefreshAfterUnauthorized(t *testing.T) {
 		})
 	}
 }
+
+func TestIncompleteMarksDoNotEraseLocalData(t *testing.T) {
+	for _, body := range []string{"", "null", "[{}]", "[", "[{\"id\":9,\"pageIndex\":null}]"} {
+		t.Run(body, func(t *testing.T) {
+			s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" {
+					t.Error("unexpected write")
+				}
+				if body == "" {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				fmt.Fprint(w, body)
+			})
+			b, _ := s.state.GetLocalBook(11)
+			b.BookID, b.Format = 7, "pdf"
+			if err := s.state.PutLocalBook(b); err != nil {
+				t.Fatal(err)
+			}
+			page := 5
+			path := s.marksPath(b, b.ProgressScope)
+			if err := atomicWriteJSON(path, []readingMark{{ID: 9, Title: "Pendiente de revisar", Page: &page}}); err != nil {
+				t.Fatal(err)
+			}
+			res := requestJSON(s.handleMarks, "POST", "/api/marks?fileId=11&onlySync=1&sync=1", "")
+			var disk []readingMark
+			if res.Code != 200 || !strings.Contains(res.Body.String(), "Pendiente") || readReadingFile(path, &disk) != nil || len(disk) != 1 || disk[0].ID != 9 {
+				t.Fatal(res.Body.String())
+			}
+		})
+	}
+}
+
+func TestAdoptedLegacyMarksStayPrivate(t *testing.T) {
+	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			t.Error("legacy mark uploaded")
+		}
+		fmt.Fprint(w, "[]")
+	})
+	b, _ := s.state.GetLocalBook(11)
+	scope := b.ProgressScope
+	b.BookID, b.Format, b.ProgressScope, b.FilePath = 7, "epub", "", "local.epub"
+	if err := s.state.PutLocalBook(b); err != nil {
+		t.Fatal(err)
+	}
+	res := requestJSON(s.handleMarks, "POST", "/api/marks?fileId=11", `{"cfi":"legacy","text":"Una nota privada"}`)
+	if res.Code != 200 {
+		t.Fatal(res.Body.String())
+	}
+	if err := s.state.AdoptLegacyProgress(11, b.FilePath, scope); err != nil {
+		t.Fatal(err)
+	}
+	res = requestJSON(s.handleMarks, "POST", "/api/marks?fileId=11&onlySync=1&sync=1", "")
+	if !strings.Contains(res.Body.String(), "Una nota privada") || !strings.Contains(res.Body.String(), `"synced":true`) {
+		t.Fatal(res.Body.String())
+	}
+	var disk []readingMark
+	if err := readReadingFile(s.marksPath(b, scope), &disk); err != nil || len(disk) > 0 {
+		t.Fatal("merged private marks into upload queue")
+	}
+	res = requestJSON(s.handleMarks, "POST", "/api/marks?fileId=11&scope=&bookId=7", `{"cfi":"stale","text":"otra"}`)
+	if res.Code != 409 {
+		t.Fatal("accepted a stale mark")
+	}
+}
+
+func TestEmptyServerResponsesAndIntentionalNoContent(t *testing.T) {
+	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/books/query" {
+			fmt.Fprint(w, "{}")
+			return
+		}
+		w.WriteHeader(204)
+	})
+	if _, err := s.client.GetReadingProgress(11); err == nil {
+		t.Error("missing progress reply")
+	}
+	if _, err := s.client.QueryBooks("", "", "", 0, 6, 0, 0, ""); err == nil {
+		t.Error("missing catalog items")
+	}
+	if _, err := s.client.SetBookStatus(11, "read"); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -29,7 +29,7 @@
     health: null,
     config: null,
     online: true,
-    viewMode: "grid", // "grid" (3x3=9/page) or "list" (8/page)
+    viewMode: "grid",
     libraries: [],
     heroList: [],
     heroIdx: 0,
@@ -58,6 +58,8 @@
     prefs: null,
     chapterIndex: 0,
     chapterData: null,
+    beforeNote: null,
+    loading: false,
     page: 0,
     totalPages: 1,
     viewportW: 600,
@@ -79,7 +81,8 @@
     hudOpen: false,
     syncTimer: null,
     lastSyncLabel: "",
-    prefetchImg: null
+    pendingImage: null,
+    ready: false
   };
 
   // ===== Helpers =====
@@ -131,19 +134,35 @@
       callback = null;
       once(err, data);
     };
-    var xhr = new XMLHttpRequest();
-    xhr.open(method, API_BASE + path, true);
-    if (LOCAL_SESSION) xhr.setRequestHeader("X-BookOrbit-Session", LOCAL_SESSION);
-    if (body !== null && body !== undefined) {
-      xhr.setRequestHeader("Content-Type", "application/json");
+    var xhr;
+    try {
+      xhr = new XMLHttpRequest();
+      xhr.open(method, API_BASE + path, true);
+      if (LOCAL_SESSION) xhr.setRequestHeader("X-BookOrbit-Session", LOCAL_SESSION);
+      if (body !== null && body !== undefined) {
+        xhr.setRequestHeader("Content-Type", "application/json");
+      }
+    } catch (e) {
+      cb("No se pudo iniciar la conexión con bookorbitd local");
+      return;
     }
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
+      if (!xhr.status) { cb("No se pudo conectar con bookorbitd local"); return; }
+      if (xhr.status === 403 && /^local reader session required\s*$/.test(xhr.responseText)) {
+        cb("La sesión local del Kindle ha cambiado. Cierra y vuelve a abrir BookOrbit desde la biblioteca.");
+        return;
+      }
       var data = null;
       try {
-        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+        data = xhr.status === 204 ? {} : JSON.parse(xhr.responseText);
       } catch (e) {
-        data = { error: "Respuesta inválida del servidor local" };
+        cb("Respuesta inválida del servidor local");
+        return;
+      }
+      if (!data || typeof data !== "object") {
+        cb("Respuesta incompleta del servidor local");
+        return;
       }
       if (xhr.status >= 200 && xhr.status < 300) {
         cb(null, data);
@@ -155,7 +174,18 @@
     xhr.onerror = function () {
       cb("No se pudo conectar con bookorbitd local");
     };
+    try {
+      return sendRequest(xhr, body);
+    } catch (e) {
+      cb("No se pudo conectar con bookorbitd local");
+      return null;
+    }
+  }
+
+  // Return the live request so the caller can cancel it on navigation.
+  function sendRequest(xhr, body) {
     xhr.send(body !== null && body !== undefined ? JSON.stringify(body) : null);
+    return xhr;
   }
 
   function coverHtml(book) {
@@ -167,7 +197,8 @@
       '<div class="cover-placeholder-author">' + author + "</div>" +
       "</div>";
     if (!book.hasCover) return ph;
-    var url = imageURL("/api/cover/" + book.id);
+    var url = imageURL("/api/cover/" + book.id + "?scope=" + encodeURIComponent(book.scope || "") +
+      (book.localOnly ? "&local=" + book.fileId : ""));
     return ph + '<img src="' + url + '" alt="" onerror="this.style.display=\'none\'">';
   }
 
@@ -250,7 +281,7 @@
 
   function setReaderMode(mode) {
     if(!mode && $("ending"))$("ending").className="reader-drawer hidden";
-    jumps=[]; toolsSerial++;
+    jumps=[]; stopToolRequest();
     if($("reader-tools"))$("reader-tools").className="reader-drawer hidden";
     appState.readerMode = mode;
     setupKindleChrome();
@@ -280,6 +311,7 @@
     if (appState.readerMode) return;
     if (appState.tab === "library") loadLibrary();
     else if (appState.tab === "home") loadHome();
+    else if (appState.tab === "collections") loadCollections();
     else setActiveTab("home");
   }
 
@@ -319,13 +351,7 @@
   function toggleViewMode() {
     appState.viewMode = (appState.viewMode === "grid") ? "list" : "grid";
     updateViewModeButton();
-    // Save preference quietly
-    apiReq("GET", "/api/config", null, function (err, cfg) {
-      if (!err && cfg && cfg.reader) {
-        cfg.reader.viewMode = appState.viewMode;
-        apiReq("POST", "/api/reader-prefs", cfg.reader, function () {});
-      }
-    });
+    saveReaderPrefs({viewMode:appState.viewMode});
     if (appState.tab === "library") {
       appState.libPage = 0;
       fetchLibraryPage();
@@ -344,8 +370,9 @@
   }
 
   function toggleBookReadStatus(book, cb) {
+    if (book.localOnly) { if (cb) cb("Solo en Kindle"); return; }
     var nextStatus = (book.readStatus === "read") ? "unread" : "read";
-    apiReq("POST", "/api/book/" + book.id + "/status", { status: nextStatus }, function (err) {
+    apiReq("POST", "/api/book/" + book.id + "/status", { status: nextStatus, scope: book.scope || "" }, function (err) {
       if (err) {
         showToast("Error actualizando estado: " + err, 3000);
         if (cb) cb(err);
@@ -382,10 +409,14 @@
   }
 
   function flushPendingSync(notify) {
+    var account = accountSerial;
     apiReq("POST", "/api/sync/flush", {}, function (err, res) {
+      if (account !== accountSerial) return;
       if (err) {
         syncTrouble=true;
-        if (notify) showToast("Sin conexión para sincronizar");
+        var partial = res && res.syncedCount > 0;
+        if (res && typeof res.pendingSync === "number") updateSyncBadge(res.pendingSync);
+        if (notify) showToast(partial ? res.syncedCount + " sincronizados · " + res.pendingSync + " pendientes" : "No se pudo sincronizar. " + err, 4200);
         return;
       }
       syncTrouble=!!res.pendingSync;
@@ -400,6 +431,40 @@
   }
 
   // ===== Book Grid & Agile List Renderers =====
+
+  // The number of rows must also be used for swipe and physical buttons.
+  function catalogPageSize(mode, library) {
+    var height = window.innerHeight || 1540;
+    var compact = window.innerWidth <= 990 || height < 1200;
+    if (mode === "grid") return height < 760 && library ? 3 : 6;
+    var room = height - (compact ? 240 : 334) - (library ? (compact ? 176 : 258) : 0);
+    return Math.max(1, Math.min(7, Math.floor(room / (compact ? 96 : 132))));
+  }
+
+  function fitLibraryStrip() {
+    var strip = $("home-lib-strip");
+    if (!strip || !strip.getBoundingClientRect) return;
+    var pills = strip.getElementsByClassName("lib-pill");
+    var right = strip.getBoundingClientRect().right;
+    for (var i = 1; i < pills.length; i++) {
+      pills[i].style.display = "";
+      if (pills[i].getBoundingClientRect().right > right) pills[i].style.display = "none";
+    }
+  }
+
+  function fitCovers(container) {
+    if (!container || !container.getBoundingClientRect) return;
+    var covers = container.getElementsByClassName("tile-cover-box");
+    if (!covers.length) return;
+    var root = $("content"), pager = root.getElementsByClassName("pager")[0];
+    var edge = pager && pager.offsetHeight ? pager.getBoundingClientRect().top : root.getBoundingClientRect().bottom;
+    var rows = Math.ceil(covers.length / 3);
+    var first = covers[0], tile = first.parentNode;
+    var labels = tile.offsetHeight - first.offsetHeight;
+    var height = Math.floor((edge - container.getBoundingClientRect().top - 6) / rows) - labels;
+    height = Math.max(72, Math.min(height, Math.round(first.offsetWidth * 1.48)));
+    for (var i = 0; i < covers.length; i++) covers[i].style.height = height + "px";
+  }
 
   function renderBookCollection(books, container, forceGrid) {
     if (!books || books.length === 0) {
@@ -466,6 +531,7 @@
     html += "</div>";
     container.innerHTML = html;
 
+    fitCovers(container);
     var tiles = container.getElementsByClassName("book-tile");
     for (var k = 0; k < tiles.length; k++) {
       (function (idx) {
@@ -512,10 +578,12 @@
       "</div>" +
       "</div>";
 
+    fitCovers($("home-grid"));
     $("hero-open-btn").onclick = function () {
       if (hero.downloaded) openReader(hero);
       else openBookModal(hero, true);
     };
+    if (hero.localOnly) $("hero-read-btn").className = "hidden";
     $("hero-read-btn").onclick = function () {
       var btn = this;
       btn.disabled = true;
@@ -557,9 +625,10 @@
 
       var cont = data.continueReading || [];
       var recent = data.recent || [];
-      if (data.libraries && data.libraries.length) {
-        appState.libraries = data.libraries;
-      }
+      if (data.online !== false || data.libraries) appState.libraries = data.libraries || [];
+      appState.heroList = cont;
+      appState.heroIdx = 0;
+      updateResumeButton();
 
       if (cont.length === 0 && recent.length === 0) {
         content.innerHTML =
@@ -569,10 +638,6 @@
         $("btn-empty-settings").onclick = renderSettingsView;
         return;
       }
-
-      appState.heroList = cont;
-      appState.heroIdx = 0;
-      updateResumeButton();
 
       // Show 3 covers when hero is present (so entire Home fits cleanly on 1 Kindle screen without scrolling!), or 6 if no hero
       var maxRecent = cont.length > 0 ? 3 : 6;
@@ -602,7 +667,7 @@
 
       html +=
         '<div class="section-head">' +
-        '<div class="section-title">' + (data.online ? "Actividad reciente" : "En tu Kindle") + "</div>" +
+        '<div class="section-title">' + (data.online ? "Actividad reciente" : (data.downloadsCount ? "En tu Kindle" : "Última consulta")) + "</div>" +
         '<div class="section-right"><button id="home-see-all" class="link-btn">Descubrir</button></div>' +
         "</div>" +
         '<div class="grid-stage' + (cont.length === 0 ? " home-compact" : " home-row-1") + '" id="home-grid"></div>';
@@ -615,6 +680,7 @@
       $("home-see-all").onclick = explore;
       var strip = $("home-lib-strip");
       if (strip) {
+        fitLibraryStrip();
         var pills = strip.getElementsByClassName("lib-pill");
         for (var p = 0; p < pills.length; p++) {
           pills[p].onclick = function () {
@@ -629,7 +695,7 @@
     });
   }
 
-  // ===== LIBRARY VIEW (Zero-Scroll Paginated 3x3 Grid OR Agile 8-Row List!) =====
+  // ===== LIBRARY VIEW (paginated grid or list) =====
 
   function loadLibrary() {
     var content = $("content");
@@ -642,13 +708,13 @@
         '<div class="section-right"><button id="lib-clear-coll" class="btn btn-outline btn-sm">× Quitar colección</button></div>' +
         "</div>";
     } else if (appState.libraries.length > 0) {
-      scopeHtml = '<div class="lib-strip" id="lib-pills">';
-      scopeHtml += '<button class="lib-pill' + (appState.libLibraryId === 0 ? " active" : "") + '" data-libid="0">Todas</button>';
-      for (var i = 0; i < Math.min(5, appState.libraries.length); i++) {
+      scopeHtml = '<div class="lib-strip"><select class="select" id="lib-picker" aria-label="Biblioteca">' +
+        '<option value="0">Todas las bibliotecas</option>';
+      for (var i = 0; i < appState.libraries.length; i++) {
         var lb = appState.libraries[i];
-        scopeHtml += '<button class="lib-pill' + (appState.libLibraryId === lb.id ? " active" : "") + '" data-libid="' + lb.id + '">' + esc(lb.name) + "</button>";
+        scopeHtml += '<option value="' + lb.id + '"' + (appState.libLibraryId === lb.id ? " selected" : "") + '>' + esc(lb.name) + "</option>";
       }
-      scopeHtml += "</div>";
+      scopeHtml += "</select></div>";
     }
 
     content.innerHTML =
@@ -688,17 +754,11 @@
       };
     }
 
-    var libPills = $("lib-pills");
-    if (libPills) {
-      var lp = libPills.getElementsByClassName("lib-pill");
-      for (var p = 0; p < lp.length; p++) {
-        lp[p].onclick = function () {
-          appState.libLibraryId = parseInt(this.getAttribute("data-libid"), 10) || 0;
-          appState.libPage = 0;
-          loadLibrary();
-        };
-      }
-    }
+    if ($("lib-picker")) $("lib-picker").onchange = function () {
+      appState.libLibraryId = parseInt(this.value, 10) || 0;
+      appState.libPage = 0;
+      fetchLibraryPage();
+    };
 
     $("lib-search-btn").onclick = function () {
       appState.libQuery = $("lib-search-input").value;
@@ -732,8 +792,9 @@
 
     // Fetch libraries list if not loaded yet
     if (appState.libraries.length === 0) {
+      var account = accountSerial;
       apiReq("GET", "/api/libraries", null, function (err, res) {
-        if (!err && res && res.items && res.items.length) {
+        if (account === accountSerial && !err && res && res.items && res.items.length) {
           appState.libraries = res.items;
           if (appState.tab === "library" && appState.libCollectionId === 0) {
             loadLibrary();
@@ -747,7 +808,8 @@
 
   function fetchLibraryPage() {
     var serial = ++catalogSerial;
-    var pageSize = appState.viewMode === "list" ? 7 : 6;
+    $("batch-download").disabled = true;
+    var pageSize = catalogPageSize(appState.viewMode, true);
     var qs =
       "?q=" + encodeURIComponent(appState.libQuery) +
       "&sort=" + encodeURIComponent(appState.libSort) +
@@ -777,13 +839,20 @@
       var size = data.size || pageSize;
       var totalPages = Math.max(1, Math.ceil(total / size));
       appState.libTotalPages = totalPages;
+      if (data.online === false) appState.libPage = data.page || 0;
+      if (appState.libPage >= totalPages) {
+        appState.libPage = totalPages - 1;
+        fetchLibraryPage();
+        return;
+      }
 
       pager.className = "pager";
       pager.innerHTML =
         '<div class="pager-left"><button id="lib-prev" class="btn btn-outline btn-sm"' + (appState.libPage <= 0 ? " disabled" : "") + ">‹ Anterior</button></div>" +
-        '<div class="pager-center">Pág. ' + (appState.libPage + 1) + " / " + formatNumber(totalPages) + " · " + formatNumber(total) + "</div>" +
+        '<div class="pager-center">' + (data.online === false ? "Descargas · " : "Pág. ") + (appState.libPage + 1) + " / " + formatNumber(totalPages) + " · " + formatNumber(total) + "</div>" +
         '<div class="pager-right"><button id="lib-next" class="btn btn-outline btn-sm"' + (appState.libPage + 1 >= totalPages ? " disabled" : "") + ">Siguiente ›</button></div>";
 
+      fitCovers(box);
       $("lib-prev").onclick = function () { libraryPrevPage(); };
       $("lib-next").onclick = function () { libraryNextPage(); };
     });
@@ -806,14 +875,16 @@
   // ===== COLLECTIONS VIEW (Paginated!) =====
 
   function loadCollections() {
+    var serial = ++catalogSerial;
     var content = $("content");
     content.innerHTML = '<div class="state-box"><p>Cargando colecciones...</p></div>';
     apiReq("GET", "/api/collections", null, function (err, data) {
-      if(appState.tab!=="collections"||pageTurn)return;
+      if(serial !== catalogSerial || appState.tab!=="collections"||pageTurn)return;
       if (err) {
         content.innerHTML = '<div class="state-box"><h3>Sin conexión</h3><p>' + esc(err) + "</p></div>";
         return;
       }
+      setOfflineIndicator(data.online !== false, data.error);
       appState.collAll = data.items || [];
       appState.collPage = 0;
       renderCollectionsPage();
@@ -827,7 +898,7 @@
       content.innerHTML = '<div class="state-box"><h3>Sin colecciones</h3><p>No tienes colecciones creadas en BookOrbit todavía.</p></div>';
       return;
     }
-    var perPage = 7;
+    var perPage = catalogPageSize("list", false);
     var totalPages = Math.max(1, Math.ceil(items.length / perPage));
     if (appState.collPage >= totalPages) appState.collPage = totalPages - 1;
     var slice = items.slice(appState.collPage * perPage, (appState.collPage + 1) * perPage);
@@ -877,10 +948,11 @@
   // ===== DOWNLOADS / OFFLINE VIEW (Paginated!) =====
 
   function loadDownloads() {
+    var serial = ++catalogSerial;
     var content = $("content");
     content.innerHTML = '<div class="state-box"><p>Cargando descargas...</p></div>';
     apiReq("GET", "/api/downloads", null, function (err, data) {
-      if(appState.tab!=="downloads")return;
+      if(serial !== catalogSerial || appState.tab!=="downloads")return;
       if (err) {
         content.innerHTML = '<div class="state-box"><h3>Error</h3><p>' + esc(err) + "</p></div>";
         return;
@@ -898,7 +970,7 @@
       content.innerHTML = '<div class="state-box"><h3>Sin libros descargados</h3><p>Descarga cualquier EPUB o PDF desde tu biblioteca para leerlo sin Wi-Fi.</p></div>';
       return;
     }
-    var perPage = appState.viewMode === "list" ? 7 : 6;
+    var perPage = catalogPageSize(appState.viewMode, false);
     var totalPages = Math.max(1, Math.ceil(items.length / perPage));
     if (appState.dlPage >= totalPages) appState.dlPage = totalPages - 1;
     var slice = items.slice(appState.dlPage * perPage, (appState.dlPage + 1) * perPage);
@@ -923,6 +995,43 @@
   // ===== SETTINGS & AUTH VIEW =====
 
   var settingsRequest = 0;
+  var accountSerial = 0;
+
+  function resetAccountView() {
+    accountSerial++;
+    catalogSerial++;
+    clearTimeout(retryTimer);
+    retryCount = 0;
+    desk = null;
+    batch = null;
+    checkingJobs = false;
+    flushing = syncTrouble = false;
+    detailSerial++;
+    clearTimeout(appState.dlTimer);
+    appState.config = null;
+    appState.libraries = [];
+    appState.heroList = [];
+    appState.heroIdx = 0;
+    appState.libPage = appState.libLibraryId = appState.libCollectionId = 0;
+    appState.libQuery = appState.libCollectionName = "";
+    appState.collAll = [];
+    appState.dlAll = [];
+    appState.detailBook = null;
+    updateResumeButton();
+    updateSyncBadge(0);
+    setOfflineIndicator(true);
+  }
+
+  function lockscreenLabel(status) {
+    status = status || {};
+    if (status.error) return status.error;
+    if (status.supported === false) return "Pantalla de bloqueo no disponible en este dispositivo";
+    if (!status.enabled) return "Desactivada. El Kindle usa su salvapantallas normal.";
+    if (!status.hasCover) return "En espera. Abre un libro con portada y conexión Wi-Fi.";
+    if (!status.active) return "Portada inactiva. Prueba a desactivar y volver a activar la opción.";
+    return "Portada activa" + (status.currentBook ? " · " + status.currentBook : "");
+  }
+
   function renderSettingsView() {
     var request = ++settingsRequest;
     sheetID++; pageTurn=null;
@@ -946,21 +1055,25 @@
       appState.config = cfg;
       var mode = cfg.authMode || "password";
       var connected = cfg.hasApiKey || cfg.hasToken;
+      var renewalNotice = "Faltan datos para renovar la sesión al caducar. Vuelve a iniciar sesión.";
       var connText = connected
         ? ("✓ Sesión guardada en " + esc(cfg.serverUrl) + (cfg.username ? " (@" + esc(cfg.username) + ")" : ""))
         : "Sin sesión iniciada. Introduce tu servidor y credenciales de BookOrbit.";
+      if (mode === "password" && cfg.hasToken && !cfg.hasApiKey && cfg.hasRefreshToken === false) {
+        connText += " · " + renewalNotice;
+      }
 
       content.innerHTML =
         (connected ? '<div id="settings-menu" class="paper">'+
           row("open-reading","Mi lectura y avisos","Actividad, objetivos y automatizaciones")+
           row("open-system","Sistema y actualizaciones","BookOrbit "+(cfg.version||"")+" · Sincronizar y actualizar")+
           row("open-server","Cuenta y conexión",cfg.username||cfg.serverUrl)+
-          row("open-cover","Pantalla de bloqueo",cfg.lockscreen&&cfg.lockscreen.enabled?"Portada activada":"Portada desactivada")+
+          row("open-cover","Pantalla de bloqueo",lockscreenLabel(cfg.lockscreen))+
           '<p id="reading-stats"></p></div><div id="settings-back" class="paper hidden">'+key("return-settings","Todos los ajustes")+'</div>':"") +
         '<div id="server-card" class="settings-card'+(connected?' hidden':'')+'">' +
         "<h2>Servidor BookOrbit</h2>" +
         '<div class="status-line" id="cfg-status">' + connText + "</div>" +
-        (connected ? '<button id="cfg-account-toggle" class="btn btn-outline btn-sm" aria-controls="cfg-account" aria-expanded="false">Editar conexión</button>' : "") +
+        (connected ? '<button id="cfg-check" class="btn btn-primary btn-sm">Comprobar conexión</button> <button id="cfg-account-toggle" class="btn btn-outline btn-sm" aria-controls="cfg-account" aria-expanded="false">Editar conexión</button>' : "") +
         '<div id="cfg-account" class="' + (connected ? "hidden" : "") + '">' +
         '<div class="field"><label>URL del servidor</label><input id="cfg-url" class="input" type="url" value="' + esc(cfg.serverUrl || "") + '" placeholder="https://bookorbit.example.com"></div>' +
         '<div class="auth-tabs">' +
@@ -969,11 +1082,11 @@
         "</div>" +
         '<div id="box-pass" class="' + (mode === "password" ? "" : "hidden") + '">' +
         '<div class="field"><label>Usuario</label><input id="cfg-user" class="input" type="text" value="' + esc(cfg.username || "") + '" placeholder="tu usuario"></div>' +
-        '<div class="field"><label>Contraseña' + (connected ? " (solo si cambias de cuenta)" : "") + '</label><input id="cfg-pass" class="input" type="password" placeholder="••••••••"></div>' +
+        '<div class="field"><label>Contraseña' + (connected ? " (para iniciar sesión de nuevo)" : "") + '</label><input id="cfg-pass" class="input" type="password" placeholder="••••••••"></div>' +
         '<button id="btn-do-login" class="btn btn-primary btn-block">' + (connected ? "Renovar / cambiar sesión" : "Iniciar sesión y guardar") + "</button>" +
         "</div>" +
         '<div id="box-key" class="' + (mode === "apikey" ? "" : "hidden") + '">' +
-        '<div class="field"><label>API Key de BookOrbit</label><input id="cfg-key" class="input" type="text" placeholder="bok_..."></div>' +
+        '<div class="field"><label>API Key de BookOrbit</label><input id="cfg-key" class="input" type="password" placeholder="bok_..."></div>' +
         '<button id="btn-save-key" class="btn btn-primary btn-block">Guardar API Key y probar</button>' +
         "</div>" +
         "</div></div>" +
@@ -981,9 +1094,7 @@
         '<div id="cover-card" class="settings-card'+(connected?' hidden':'')+'">' +
         "<h2>Portada en pantalla de bloqueo</h2>" +
         '<div class="status-line" id="lock-status">' +
-          ((cfg.lockscreen && cfg.lockscreen.enabled)
-            ? ("✓ Activada" + (cfg.lockscreen.currentBook ? " · Portada actual: " + esc(cfg.lockscreen.currentBook) : " · Se actualizará al abrir un libro"))
-            : "Desactivada (el Kindle usa su salvapantallas normal)") +
+          esc(lockscreenLabel(cfg.lockscreen)) +
         "</div>" +
         '<div class="btn-row">' +
         '<button id="btn-cfg-lock-toggle" class="btn ' + ((cfg.lockscreen && cfg.lockscreen.enabled) ? "btn-primary" : "btn-outline") + ' btn-sm">' +
@@ -1006,6 +1117,10 @@
         "</div>" +
         "</div>";
 
+      if (appState.health && appState.health.storageWarning) {
+        content.innerHTML = '<div class="status-line">' + esc(appState.health.storageWarning) +
+          '. Haz una copia de la carpeta bookorbit por USB antes de restaurar los archivos y reiniciar el Kindle.</div>' + content.innerHTML;
+      }
       if(connected){
         var section = function (name) {
           $("settings-menu").className=name?"paper hidden":"paper";
@@ -1042,85 +1157,95 @@
         $("box-pass").className = "hidden";
       };
 
+      function submitAccount(path, payload, checkOnly) {
+        var buttons = ["btn-do-login", "btn-save-key", "btn-cfg-logout", "cfg-check"];
+        function disable(value) {
+          buttons.forEach(function (id) { if ($(id)) $(id).disabled = value; });
+        }
+        disable(true);
+        $("cfg-status").textContent = "Comprobando conexión…";
+        apiReq("POST", path, payload, function (err, res) {
+          var current = request === settingsRequest && appState.tab === "settings";
+          if (current) disable(false);
+          if (err) {
+            if (current) $("cfg-status").textContent = "Error: " + err;
+            else showToast(err);
+            return;
+          }
+          if (checkOnly) {
+            if (current) {
+              var missing = mode === "password" && !cfg.hasApiKey && res.hasRefreshToken === false;
+              $("cfg-status").textContent = "Conexión verificada con " + cfg.serverUrl + (missing ? " · " + renewalNotice : "");
+            }
+            return;
+          }
+          resetAccountView();
+          if (path === "/api/logout") {
+            showToast("Sesión cerrada");
+            renderSettingsView();
+          } else {
+            if (path === "/api/login" && res.hasRefreshToken === false) showToast(renewalNotice, 7000);
+            else showToast("Conectado como @" + (res.user && res.user.username || "usuario"));
+            setActiveTab("home");
+          }
+        });
+      }
+      if (connected) $("cfg-check").onclick = function () {
+        submitAccount("/api/config", {testAuth: true}, true);
+      };
       $("btn-do-login").onclick = function () {
-        if (batch) batch.active = false;
-        appState.libraries = [];
-        var btn = this;
-        btn.disabled = true;
-        btn.textContent = "Conectando...";
-        apiReq("POST", "/api/login", {
+        if (!$("cfg-pass").value || !$("cfg-url").value || !$("cfg-user").value) {
+          $("cfg-status").textContent = "Introduce servidor, usuario y contraseña.";
+          return;
+        }
+        submitAccount("/api/login", {
           serverUrl: $("cfg-url").value,
           username: $("cfg-user").value,
           password: $("cfg-pass").value
-        }, function (lerr, res) {
-          btn.disabled = false;
-          btn.textContent = "Iniciar sesión y guardar";
-          if (lerr) {
-            $("cfg-status").textContent = "Error: " + lerr;
-            return;
-          }
-          showToast("Sesión guardada (@" + (res.user && res.user.username ? res.user.username : "usuario") + ")");
-          setActiveTab("home");
         });
       };
-
       $("btn-save-key").onclick = function () {
-        if (batch) batch.active = false;
-        appState.libraries = [];
-        var btn = this;
-        btn.disabled = true;
-        btn.textContent = "Probando...";
-        apiReq("POST", "/api/config", {
+        if (!$("cfg-key").value.trim() || !$("cfg-url").value) {
+          $("cfg-status").textContent = "Introduce el servidor y la API key.";
+          return;
+        }
+        submitAccount("/api/config", {
           serverUrl: $("cfg-url").value,
           authMode: "apikey",
           apiKey: $("cfg-key").value,
           testAuth: true
-        }, function (kerr, res) {
-          btn.disabled = false;
-          btn.textContent = "Guardar API Key y probar";
-          if (kerr) {
-            $("cfg-status").textContent = "Error: " + kerr;
-            return;
-          }
-          showToast("Conectado como @" + (res.user && res.user.username ? res.user.username : "usuario"));
-          setActiveTab("home");
         });
       };
 
+      $("btn-cfg-lock-toggle").disabled = !!(cfg.lockscreen && cfg.lockscreen.supported === false && !cfg.lockscreen.enabled);
       $("btn-cfg-lock-toggle").onclick = function () {
         var next = !(cfg.lockscreen && cfg.lockscreen.enabled);
         var button = this;
         button.disabled = true;
-        apiReq("POST", "/api/lockscreen", { enabled: next }, function (lerr) {
+        apiReq("POST", "/api/lockscreen", { enabled: next }, function (lerr, result) {
           if (request !== settingsRequest || appState.tab !== "settings") return;
           button.disabled = false;
           if (lerr) {
             showToast("Error: " + lerr);
             return;
           }
-          showToast(next ? "Portada de bloqueo activada ✓" : "Portada de bloqueo desactivada");
-          cfg.lockscreen = cfg.lockscreen || {};
-          cfg.lockscreen.enabled = next;
-          button.className = "btn btn-sm " + (next ? "btn-primary" : "btn-outline");
-          button.textContent = next ? "Desactivar portada de bloqueo" : "Activar portada de bloqueo";
-          $("lock-status").textContent = next ? "✓ Activada" + (cfg.lockscreen.currentBook ?
-            " · Portada actual: " + cfg.lockscreen.currentBook : " · Se actualizará al abrir un libro") :
-            "Desactivada (el Kindle usa su salvapantallas normal)";
+          cfg.lockscreen = result.lockscreen || {};
+          var enabled = cfg.lockscreen.enabled;
+          button.disabled = cfg.lockscreen.supported === false && !enabled;
+          button.className = "btn btn-sm " + (enabled ? "btn-primary" : "btn-outline");
+          button.textContent = enabled ? "Desactivar portada de bloqueo" : "Activar portada de bloqueo";
+          $("lock-status").textContent = lockscreenLabel(cfg.lockscreen);
+          showToast($("lock-status").textContent);
         });
       };
-      $("btn-cfg-sync").onclick = function () { if (!appState.online) reconnect(); else flushPendingSync(true); };
+      $("btn-cfg-sync").onclick = function () { flushPendingSync(true); };
       $("btn-cfg-cache").onclick = function () {
-        apiReq("POST", "/api/cache/clear", {}, function () {
-          showToast("Caché temporal limpiada");
+        apiReq("POST", "/api/cache/clear", {}, function (err) {
+          showToast(err || "Caché temporal limpiada");
         });
       };
       $("btn-cfg-logout").onclick = function () {
-        if (batch) batch.active = false;
-        appState.libraries = [];
-        apiReq("POST", "/api/logout", {}, function () {
-          showToast("Sesión cerrada");
-          renderSettingsView();
-        });
+        submitAccount("/api/logout", {});
       };
       $("btn-cfg-exit").onclick = function () {
         apiReq("POST", "/api/system/exit", {}, function () {});
@@ -1130,11 +1255,20 @@
 
   // ===== BOOK DETAIL BOTTOM SHEET & DOWNLOAD =====
 
+  var detailSerial = 0;
   function openBookModal(book, autoDownload) {
+    var serial = ++detailSerial;
+    function confirmRemoval(visible) {
+      $("delete-confirm").className = visible ? "detail-actions" : "hidden";
+      $("detail-actions").className = visible ? "detail-actions hidden" : "detail-actions";
+    }
+    confirmRemoval(false);
+    $("delete-confirm-btn").disabled = false;
     appState.detailBook = book;
+    $("book-links").style.display = book.localOnly ? "none" : "";
     $("book-links").onclick=function(){moreBook(book);};
     if (appState.dlTimer) {
-      clearInterval(appState.dlTimer);
+      clearTimeout(appState.dlTimer);
       appState.dlTimer = null;
     }
 
@@ -1169,7 +1303,8 @@
       lockBtn.onclick = function () {
         lockBtn.disabled = true;
         lockBtn.textContent = "Guardando...";
-        apiReq("POST", "/api/lockscreen", { bookId: appState.detailBook.id, title: appState.detailBook.title || "" }, function (err) {
+        apiReq("POST", "/api/lockscreen", { scope: book.scope || "", bookId: book.id, title: appState.detailBook.title || "" }, function (err) {
+          if (serial !== detailSerial) return;
           lockBtn.disabled = false;
           if (err) {
             lockBtn.textContent = "Portada bloqueo";
@@ -1190,6 +1325,7 @@
     readBtn.onclick = function () {
       readBtn.disabled = true;
       toggleBookReadStatus(appState.detailBook, function (err, newStatus) {
+        if (serial !== detailSerial) return;
         readBtn.disabled = false;
         if (err) return;
         var nowRead = newStatus === "read";
@@ -1210,7 +1346,7 @@
       adoptBtn.disabled = true;
       adoptBtn.textContent = "Comprobando archivo…";
       apiReq("POST", "/api/local/" + book.fileId + "/adopt-progress", {}, function (err) {
-        if (appState.detailBook !== book) return;
+        if (serial !== detailSerial) return;
         adoptBtn.disabled = false;
         adoptBtn.textContent = "Vincular progreso";
         if (err) { showToast(err, 4200); return; }
@@ -1229,21 +1365,27 @@
     }
 
     primaryBtn.onclick = function () {
-      if (appState.detailBook.downloaded) {
+      if (book.downloaded) {
         closeBookModal();
-        openReader(appState.detailBook);
+        openReader(book);
       } else {
-        startDownloadAndOpen(appState.detailBook);
+        startDownloadAndOpen(book);
       }
     };
 
-    deleteBtn.onclick = function () {
-      apiReq("DELETE", "/api/local/" + appState.detailBook.fileId, null, function (err) {
+    deleteBtn.onclick = function () { confirmRemoval(true); };
+    $("delete-cancel").onclick = function () { confirmRemoval(false); };
+    $("delete-confirm-btn").onclick = function () {
+      this.disabled = true;
+      apiReq("DELETE", "/api/local/" + book.fileId + "?bookId=" + book.id +
+        "&scope=" + encodeURIComponent(book.scope || ""), null, function (err) {
+        if (serial !== detailSerial) return;
+        $("delete-confirm-btn").disabled = false;
         if (err) {
           showToast("Error: " + err);
           return;
         }
-        appState.detailBook.downloaded = false;
+        book.downloaded = false;
         showToast("Descarga eliminada del Kindle");
         closeBookModal();
         setActiveTab(appState.tab);
@@ -1253,11 +1395,15 @@
     $("detail-modal").className = "modal";
     $("detail-sheet").scrollTop = $("detail-desc").scrollTop = 0;
 
-    if (!book.description && appState.online) {
+    if (!book.localOnly && !book.description && appState.online) {
       apiReq("GET", "/api/book/" + book.id, null, function (err, res) {
-        if (!err && res && res.book && appState.detailBook && appState.detailBook.id === book.id) {
+        if (!err && res && res.book && serial === detailSerial) {
           if (res.book.description) {
             $("detail-desc").textContent = res.book.description;
+          }
+          if (res.book.id === book.id) {
+            if (res.book.libraryId) book.libraryId = res.book.libraryId;
+            if (res.book.collectionIds) book.collectionIds = res.book.collectionIds;
           }
         }
       });
@@ -1269,8 +1415,10 @@
   }
 
   function closeBookModal() {
+    detailSerial++;
+    appState.detailBook = null;
     if (appState.dlTimer) {
-      clearInterval(appState.dlTimer);
+      clearTimeout(appState.dlTimer);
       appState.dlTimer = null;
     }
     $("detail-modal").className = "modal hidden";
@@ -1284,55 +1432,57 @@
     $("detail-dl-fill").style.width = "5%";
     $("detail-dl-text").textContent = "Conectando con BookOrbit...";
 
-    apiReq("POST", "/api/download", downloadPayload(book), function (err, res) {
-      if (err) {
-        primaryBtn.disabled = false;
-        primaryBtn.textContent = "Reintentar descarga";
-        $("detail-dl-text").textContent = "Error: " + err;
-        return;
-      }
-      if (res.alreadyDownloaded) {
-        book.downloaded = true;
-        closeBookModal();
-        openReader(book);
-        return;
-      }
-
-      appState.dlTimer = setInterval(function () {
-        apiReq("GET", "/api/download/" + book.fileId + "/status", null, function (serr, st) {
-          if (serr || !st) return;
-          if (st.error) {
-            clearInterval(appState.dlTimer);
-            appState.dlTimer = null;
-            primaryBtn.disabled = false;
-            primaryBtn.textContent = "Reintentar descarga";
-            $("detail-dl-text").textContent = "Error: " + st.error;
-            return;
-          }
+    var serial = detailSerial, errors = 0;
+    function fail(message) {
+      primaryBtn.disabled = false;
+      primaryBtn.textContent = "Reintentar descarga";
+      $("detail-dl-text").textContent = "Error: " + message;
+    }
+    function ready(local) {
+      if (local && local.progressScope) book.scope = local.progressScope;
+      book.downloaded = true;
+      closeBookModal();
+      openReader(book);
+    }
+    function poll() {
+      if (serial !== detailSerial) return;
+      apiReq("GET", "/api/download/" + book.fileId + "/status", null, function (err, st) {
+        if (serial !== detailSerial) return;
+        if (err || !st) {
+          if (++errors >= 3) return fail(err || "Servicio local no disponible");
+        } else {
+          errors = 0;
+          if (st.error) return fail(st.error);
+          if (st.done) return ready(st.book);
+          if (!st.active) return fail("Descarga interrumpida");
           var pct = st.percent || 0;
           $("detail-dl-fill").style.width = Math.max(5, pct) + "%";
-          $("detail-dl-text").textContent = "Descargando... " + pct + "%" + (st.total ? " (" + formatBytes(st.downloaded) + " / " + formatBytes(st.total) + ")" : "");
-          if (st.done) {
-            clearInterval(appState.dlTimer);
-            appState.dlTimer = null;
-            book.downloaded = true;
-            closeBookModal();
-            openReader(book);
-          }
-        });
-      }, 400);
+          $("detail-dl-text").textContent = "Descargando... " + (st.total > 0 ?
+            pct + "% (" + formatBytes(st.downloaded) + " / " + formatBytes(st.total) + ")" : formatBytes(st.downloaded));
+        }
+        appState.dlTimer = setTimeout(poll, 600);
+      });
+    }
+    apiReq("POST", "/api/download", downloadPayload(book), function (err, res) {
+      if (serial !== detailSerial) return;
+      if (err) return fail(err);
+      if (res.alreadyDownloaded) return ready(res.book);
+      poll();
     });
   }
 
   function downloadPayload(book) {
     return {
+      scope: book.scope || "",
       bookId: book.id,
+      libraryId: book.libraryId || 0,
+      collectionIds: book.collectionIds || [],
       fileId: book.fileId,
       format: book.format,
       title: book.title,
       authors: book.authors || [],
       seriesName: book.seriesName || "",
-      seriesIndex: book.seriesIndex || null,
+      seriesIndex: book.seriesIndex == null ? null : book.seriesIndex,
       hasCover: !!book.hasCover
     };
   }
@@ -1342,7 +1492,7 @@
   var batch = null;
 
   function beginReading(book) {
-    reading = { book: book, marks: [], started: 0, seconds: 0, turns: 0, serial: 0 };
+    reading = { book: book, moved: false, marks: [], started: 0, seconds: 0, turns: 0, serial: 0 };
     requestMarks(null, false);
   }
 
@@ -1391,7 +1541,7 @@
       end.shift();
       if (part) base += "/" + part;
     }
-    return { text: p.textContent.trim(), cfi: "epubcfi(/6/" + ((epubState.chapterIndex + 1) * 2) +
+    return { text: p.textContent.trim(), cfi: "epubcfi(/6/" + epubSpineStep(epubState.chapterIndex) +
       "!/4" + base + ",/" + start.join("/") + ",/" + end.join("/") + ")" };
   }
 
@@ -1412,7 +1562,8 @@
   function requestMarks(mark, sync) {
     if (!reading) return;
     var owner = reading, serial = ++owner.serial;
-    var url = "/api/marks?fileId=" + owner.book.fileId;
+    var url = "/api/marks?fileId=" + owner.book.fileId + "&bookId=" + owner.book.id +
+      "&scope=" + encodeURIComponent(owner.book.scope || "");
     if (sync) url += "&sync=1" + (mark ? "" : "&onlySync=1");
     apiReq(mark || sync ? "POST" : "GET", url, mark, function (err, data) {
       if (reading !== owner || serial !== owner.serial) return;
@@ -1429,17 +1580,18 @@
     $("marks-panel").className = "reader-drawer hidden";
     if (appState.readerMode === "pdf") {
       togglePdfHud(false);
-      loadPdfPage(m.pageIndex + 1);
-      schedulePdfSave(true);
+      rememberJump();
+      loadPdfPage(m.pageIndex + 1, true);
       return;
     }
     var point = (m.cfi || "").replace(/,([^,]+),[^,]+\)$/, "$1[;s=a])");
     var match = /^epubcfi\(\/6\/(\d+)/.exec(point);
-    var index = match ? Number(match[1]) / 2 - 1 : -1;
+    var index = match ? epubIndexForStep(Number(match[1])) : -1;
     if (index < 0 || index >= epubState.meta.spine.length || !epubPathForCFI(point, index)) {
       showToast("Esta posición no es compatible con el lector");
       return;
     }
+    rememberJump();
     toggleEpubHud(false);
     loadEpubChapter(index, 0, function () { scheduleEpubSave(true); }, point);
   }
@@ -1469,12 +1621,18 @@
     items.forEach(function (item) {
       var btn = document.createElement("button");
       btn.className = "toc-item";
-      btn.textContent = (!choose && !item.id ? "Local · " : "") + (item.text || item.title).slice(0, 180);
+      btn.textContent = (!choose && !item.id ? "Local · " : "") + (item.text || item.title || (pdf ? "Página " + (item.pageIndex + 1) : "Marcador")).slice(0, 180);
       btn.onclick = function () {
         if (choose) requestMarks(item, true);
         else jumpToMark(item);
       };
       list.appendChild(btn);
+    });
+  }
+
+  function saveReaderPrefs(patch) {
+    apiReq("POST", "/api/reader-prefs", patch, function (err) {
+      if (err) showToast("No se guardaron los ajustes. " + err, 4200);
     });
   }
 
@@ -1484,8 +1642,7 @@
     if (!prefs) return;
     prefs.night = !prefs.night;
     applyNight(mode, prefs);
-    prefs.viewMode = appState.viewMode;
-    apiReq("POST", "/api/reader-prefs", prefs, function (err) { if (err) showToast(err); });
+    saveReaderPrefs({night:prefs.night});
   }
 
   function applyNight(mode, prefs) {
@@ -1493,35 +1650,58 @@
     $(mode + "-night").textContent = prefs.night ? "Día" : "Noche";
   }
 
-  function runBatch(books,complete,scope) {
-    if (batch) return;
-    var queue = books.filter(function (b) { return b.fileId && !b.downloaded && b.supported; });
-    if (!queue.length) { showToast("Esta página ya está descargada"); return; }
+  function runBatch(books, complete, scope) {
+    if (batch) {
+      if (complete) complete(false);
+      return;
+    }
+    var queue = books.filter(function (b) { return b && b.fileId > 0 && !b.downloaded && b.supported; });
+    if (!queue.length) {
+      var allLocal = books.length > 0 && books.every(function (b) { return b && b.downloaded; });
+      if (complete) complete(allLocal);
+      else showToast(allLocal ? "Esta página ya está descargada" : "No hay archivos compatibles para descargar");
+      return;
+    }
     var done = 0, failed = 0;
-    batch = { active: true };
+    var current = {};
+    batch = current;
     function next() {
-      if (!batch.active) { batch = null; if(complete)complete(false); return; }
+      if (batch !== current) return;
       if (!queue.length) {
         batch = null;
-        if(complete)complete(!failed);
+        if (complete) complete(!failed);
         showToast(done + (done === 1 ? " descargado" : " descargados") + (failed ? " · " + failed + (failed === 1 ? " error" : " errores") : ""));
         if (appState.tab === "library" && !appState.readerMode) fetchLibraryPage();
         return;
       }
       var b = queue.shift();
-      var attempts = 0;
-      function finish(ok) { if (ok) { b.downloaded = true; done++; } else failed++; next(); }
+      var attempts = 0, errors = 0;
+      function finish(ok) {
+        if (ok) { b.downloaded = true; done++; } else failed++;
+        next();
+      }
       function poll() {
+        if (batch !== current) return;
         apiReq("GET", "/api/download/" + b.fileId + "/status", null, function (err, st) {
-          if (err || !st || st.error || ++attempts > 630) finish(false);
-          else if (st.done) finish(true);
-          else setTimeout(poll, 1000);
+          if (batch !== current) return;
+          if (err || !st) {
+            if (++errors >= 3) return finish(false);
+          } else {
+            errors = 0;
+            if (st.error) return finish(false);
+            if (st.done) return finish(true);
+            if (!st.active) return finish(false);
+          }
+          if (++attempts > 630) return finish(false);
+          setTimeout(poll, 1000);
         });
       }
       showToast("Descargando " + b.title);
-      var payload=downloadPayload(b); if(scope)payload.scope=scope;
+      var payload = downloadPayload(b);
+      if (scope) payload.scope = scope;
       apiReq("POST", "/api/download", payload, function (err, result) {
-        if (err) finish(false);
+        if (batch !== current) return;
+        if (err || !result) finish(false);
         else if (result.alreadyDownloaded) finish(true);
         else poll();
       });
@@ -1604,6 +1784,11 @@
     setReaderMode("epub");
     epubState.book = book;
     epubState.chapterData = null;
+    epubState.beforeNote = null;
+    epubState.loading = true;
+    epubState.chapterIndex = epubState.page = 0;
+    epubState.totalPages = 1;
+    epubState.prefs = null;
     epubState.meta = null;
     epubState.textAnchor = "";
     var opening = ++epubState.chapterRequest;
@@ -1620,8 +1805,8 @@
 
     apiReq("GET", "/api/local/" + book.fileId + "/epub/meta", null, function (err, data) {
       if (opening !== epubState.chapterRequest || appState.readerMode !== "epub") return;
-      if (err) {
-        showToast("Error abriendo EPUB: " + err, 3500);
+      if (err || !data || !data.meta || !data.meta.spine || !data.meta.spine.length) {
+        showToast("Error abriendo EPUB: " + (err || "Sin capítulos disponibles"), 3500);
         closeEpubReader();
         return;
       }
@@ -1665,12 +1850,14 @@
   }
 
   function closeEpubReader(afterSave) {
+    // A quick look at a book must not replace a newer remote position.
+    var save = !reading || reading.moved || typeof afterSave === "function";
     endReading();
     if (epubState.syncTimer) {
       clearTimeout(epubState.syncTimer);
       epubState.syncTimer = null;
     }
-    if (epubState.book && epubState.meta) saveEpubProgress(true,false,afterSave);
+    if (save && epubState.book && epubState.meta) saveEpubProgress(true,false,afterSave);
     epubState.chapterRequest++;
     setReaderMode(null);
     readerFullscreen(false);
@@ -1788,11 +1975,30 @@
     return "";
   }
 
+  function epubLinearCount() {
+    var meta = epubState.meta;
+    return meta && meta.spine ? meta.linearCount || meta.spine.length : 0;
+  }
+
+  function epubSpineStep(index) {
+    var meta = epubState.meta;
+    var item = meta && meta.spine && meta.spine[index];
+    return item && item.cfiStep || (index + 1) * 2;
+  }
+
+  function epubIndexForStep(step) {
+    var spine = epubState.meta && epubState.meta.spine || [];
+    for (var i = 0; i < spine.length; i++) {
+      if (epubSpineStep(i) === step) return i;
+    }
+    return -1;
+  }
+
   function epubPathForCFI(cfi, chapterIndex) {
     // Resolve only the point-CFI subset supported by this reader. Range and
     // text-assertion CFIs continue to work via the existing percentage fallback.
     var match = /^epubcfi\(\/6\/(\d+)(?:\[[^\[\]^]*\])?!\/4((?:\/\d+(?:\[[^\[\]^]*\])?)+:\d+)(\[;s=[ab]\])?\)$/.exec(cfi || "");
-    if (!match || Number(match[1]) !== (chapterIndex + 1) * 2) return "";
+    if (!match || Number(match[1]) !== epubSpineStep(chapterIndex)) return "";
     // The old generated marker had this exact shape and was not a text position.
     if (!match[3] && /^\/\d+\/1:0$/.test(match[2])) return "";
     return match[2];
@@ -1911,12 +2117,20 @@
     if (index < 0) index = 0;
     if (index >= epubState.meta.spine.length) index = epubState.meta.spine.length - 1;
 
+    epubState.loading = true;
     var request = ++epubState.chapterRequest;
     apiReq("GET", "/api/local/" + epubState.book.fileId + "/epub/chapter/" + index, null, function (err, ch) {
       if (request !== epubState.chapterRequest || appState.readerMode !== "epub") return;
-      if (err) {
-        showToast("Error cargando capítulo: " + err);
+      epubState.loading = false;
+      if (err || !ch || typeof ch.html !== "string") {
+        showToast("Error cargando capítulo: " + (err || "Respuesta incompleta"));
+        if (!epubState.chapterData) closeEpubReader();
         return;
+      }
+      if (index < epubLinearCount()) epubState.beforeNote = null;
+      else if (epubState.chapterData && epubState.chapterIndex < epubLinearCount()) {
+        // A non-linear note must never replace the position in the main text.
+        epubState.beforeNote = epubPosition();
       }
       epubState.chapterIndex = index;
       epubState.chapterData = ch;
@@ -1932,6 +2146,8 @@
           (function (sp, target) {
             links[i].onclick = function (e) {
               e.preventDefault();
+              if (epubState.loading) return;
+              rememberJump();
               if (sp === epubState.chapterIndex && target) {
                 layoutEpubColumns(0, false, "", target);
                 scheduleEpubSave(true);
@@ -1962,13 +2178,14 @@
     var ch = epubState.chapterData;
     if (!ch) return 0;
     var span = (ch.endPct || 0) - (ch.startPct || 0);
-    if(epubState.meta && epubState.meta.spine && epubState.chapterIndex===epubState.meta.spine.length-1 && epubState.page===epubState.totalPages-1)return 100;
+    if (epubState.beforeNote) return epubState.beforeNote.percentage;
+    if (epubState.chapterIndex === epubLinearCount()-1 && epubState.page === epubState.totalPages-1) return 100;
     var frac = epubState.totalPages > 1 ? (epubState.page / (epubState.totalPages - 1)) : 0;
     return Math.max(0, Math.min(100, (ch.startPct || 0) + frac * span));
   }
 
   function buildEpubCFI() {
-    var spineStep = (epubState.chapterIndex + 1) * 2;
+    var spineStep = epubSpineStep(epubState.chapterIndex);
     var anchor = epubState.textAnchor || epubAnchorAtPage();
     return anchor ? "epubcfi(/6/" + spineStep + "!/4" + anchor + "[;s=a])" : "";
   }
@@ -1982,11 +2199,15 @@
       (epubState.page + 1) + "/" + epubState.totalPages + " · " + pct + "%" +
       (epubState.lastSyncLabel ? " · " + epubState.lastSyncLabel : "");
     footer("epub",pct,epubState.page+1,epubState.totalPages,remaining.slice(3));
-    $("epub-hud-pos").textContent = "Cap. " + (epubState.chapterIndex + 1) + "/" + (ch ? ch.spineCount : 1) + " · " + pct + "%";
+    var count = epubLinearCount() || (ch ? ch.spineCount : 1);
+    var section = epubState.chapterIndex < count ? "Cap. " + (epubState.chapterIndex + 1) + "/" + count : "Nota";
+    $("epub-hud-pos").textContent = section + " · " + pct + "%";
     $("epub-hud-bar").style.width = pct + "%";
   }
 
   function scheduleEpubSave(immediate) {
+    if (epubState.beforeNote) return;
+    if (reading) reading.moved = true;
     if (epubState.syncTimer) clearTimeout(epubState.syncTimer);
     if (immediate) {
       saveEpubProgress(true);
@@ -1998,22 +2219,32 @@
     }, 3500);
   }
 
+  function epubPosition() {
+    return {
+      percentage: Math.round(computeEpubPercent() * 100) / 100,
+      cfi: buildEpubCFI(),
+      chapterIndex: epubState.chapterIndex,
+      chapterFrac: epubState.totalPages > 0 ? epubState.page / epubState.totalPages : 0
+    };
+  }
+
   function saveEpubProgress(pushRemote, notify, afterSave) {
     if (!epubState.book || !epubState.chapterData) return;
     var requestSerial = ++progressRequestSerial;
-    var pct = computeEpubPercent();
-    var frac = epubState.totalPages > 0 ? (epubState.page / epubState.totalPages) : 0;
+    var pos = epubState.beforeNote || epubPosition();
     apiReq("POST", "/api/sync/progress?sync=" + (pushRemote ? "1" : "0"), {
+      progressScope: epubState.book.scope || "",
       bookId: epubState.book.id,
       fileId: epubState.book.fileId,
       format: "epub",
-      percentage: Math.round(pct * 100) / 100,
-      cfi: buildEpubCFI(),
-      chapterIndex: epubState.chapterIndex,
-      chapterFrac: frac
+      percentage: pos.percentage,
+      cfi: pos.cfi,
+      chapterIndex: pos.chapterIndex,
+      chapterFrac: pos.chapterFrac
     }, function (err, res) {
       if(typeof afterSave==="function")afterSave(err,res);
       if (appState.readerMode !== "epub" || requestSerial !== progressRequestSerial) return;
+      if (reading && pushRemote && !err && res && res.savedLocal) reading.moved = false;
       var label = progressSyncLabel(err, res, pushRemote);
       epubState.lastSyncLabel = label;
       updateEpubFooter();
@@ -2022,6 +2253,7 @@
   }
 
   function epubNextPage() {
+    if (epubState.loading || !epubState.chapterData) return;
     if (epubState.hudOpen) { toggleEpubHud(false); return; }
     if (epubState.page + 1 < epubState.totalPages) {
       recordReading(true);
@@ -2029,9 +2261,11 @@
       epubState.textAnchor = "";
       renderEpubPageOffset();
       scheduleEpubSave(false);
-    } else if (epubState.meta && epubState.chapterIndex + 1 < epubState.meta.spine.length) {
+    } else if (epubState.chapterIndex + 1 < epubLinearCount()) {
       recordReading(true);
       loadEpubChapter(epubState.chapterIndex + 1, 0, function () { scheduleEpubSave(true); });
+    } else if (epubState.chapterIndex >= epubLinearCount()) {
+      leaveEpubNote();
     } else {
       endOffer(epubState.book);
       scheduleEpubSave(true);
@@ -2039,15 +2273,23 @@
   }
 
   function epubPrevPage() {
+    if (epubState.loading || !epubState.chapterData) return;
     if (epubState.hudOpen) { toggleEpubHud(false); return; }
     if (epubState.page > 0) {
       epubState.page--;
       epubState.textAnchor = "";
       renderEpubPageOffset();
       scheduleEpubSave(false);
+    } else if (epubState.chapterIndex >= epubLinearCount()) {
+      leaveEpubNote();
     } else if (epubState.chapterIndex > 0) {
       loadEpubChapter(epubState.chapterIndex - 1, "last", function () { scheduleEpubSave(true); });
     }
+  }
+
+  function leaveEpubNote() {
+    if (jumps.length) jumpBack();
+    else loadEpubChapter(0, 0, function () { scheduleEpubSave(true); });
   }
 
   function toggleEpubHud(force) {
@@ -2088,8 +2330,12 @@
     var anchor = epubState.textAnchor || epubAnchorAtPage();
     applyEpubPrefsDOM();
     layoutEpubColumns(curFrac, false, anchor);
-    epubState.prefs.viewMode = appState.viewMode;
-    apiReq("POST", "/api/reader-prefs", epubState.prefs, function () {});
+    var p = epubState.prefs;
+    saveReaderPrefs({
+      fontFamily:p.fontFamily, fontSize:p.fontSize, lineHeight:p.lineHeight,
+      marginX:p.marginX, marginY:p.marginY, ragged:p.ragged,
+      noHyphens:p.noHyphens, footer:p.footer, night:p.night
+    });
   }
 
   // =========================================================================
@@ -2099,7 +2345,10 @@
   function openPdfReader(book) {
     var openingRevision = ++progressRequestSerial;
     setReaderMode("pdf");
+    cancelPdfImage();
+    pdfState.ready = false;
     pdfState.book = book;
+    pdfState.prefs = null;
     pdfState.meta = null;
     pdfState.page = 1;
     pdfState.totalPages = 1;
@@ -2119,8 +2368,8 @@
 
     apiReq("GET", "/api/local/" + book.fileId + "/pdf/meta", null, function (err, data) {
       if (appState.readerMode !== "pdf" || openingRevision !== progressRequestSerial) return;
-      if (err) {
-        showToast("Error abriendo PDF: " + err, 3500);
+      if (err || !data || !data.meta || !(data.meta.pageCount > 0)) {
+        showToast("Error abriendo PDF: " + (err || "Sin páginas disponibles"), 3500);
         closePdfReader();
         return;
       }
@@ -2158,12 +2407,16 @@
   }
 
   function closePdfReader(afterSave) {
+    // A quick look at a book must not replace a newer remote position.
+    var save = !reading || reading.moved || typeof afterSave === "function";
     endReading();
     if (pdfState.syncTimer) {
       clearTimeout(pdfState.syncTimer);
       pdfState.syncTimer = null;
     }
-    if (pdfState.book && pdfState.meta) savePdfProgress(true,false,afterSave);
+    cancelPdfImage();
+    if (save && pdfState.book && pdfState.meta) savePdfProgress(true,false,afterSave);
+    $("pdf-img").removeAttribute("src");
     setReaderMode(null);
     readerFullscreen(false);
     $("pdf-view").className = "reader-shell hidden";
@@ -2180,25 +2433,55 @@
     );
   }
 
-  function loadPdfPage(page) {
+  function cancelPdfImage() {
+    var img = pdfState.pendingImage;
+    pdfState.pendingImage = null;
+    if (img) {
+      img.onload = img.onerror = null;
+      img.removeAttribute("src");
+    }
+    $("pdf-retry").className = "pdf-loading hidden";
+    $("pdf-retry").onclick = null;
+  }
+
+  // The daemon already prefetches adjacent pages. Keep the last good page
+  // visible (and saved) until the requested one has actually decoded.
+  function loadPdfPage(page, save) {
+    if (!pdfState.meta || appState.readerMode !== "pdf") return;
     if (page < 1) page = 1;
     if (page > pdfState.totalPages) page = pdfState.totalPages;
-    pdfState.page = page;
-    updatePdfFooter();
-
-    var img = $("pdf-img");
+    cancelPdfImage();
+    if (typeof save === "boolean") progressRequestSerial++;
+    var img = new Image();
+    pdfState.pendingImage = img;
     var loader = $("pdf-loading");
     loader.className = "pdf-loading";
+    img.className = "pdf-img";
+    img.id = "pdf-img";
+    img.alt = "Página PDF";
     img.onload = function () {
+      if (pdfState.pendingImage !== img || appState.readerMode !== "pdf") return;
+      pdfState.pendingImage = null;
+      img.onload = img.onerror = null;
+      var previous = $("pdf-img");
+      previous.parentNode.replaceChild(img, previous);
       loader.className = "pdf-loading hidden";
-      if (pdfState.page + 1 <= pdfState.totalPages) {
-        pdfState.prefetchImg = new Image();
-        pdfState.prefetchImg.src = pdfPageUrl(pdfState.page + 1);
-      }
+      if (save === false && page === pdfState.page + 1) recordReading(true);
+      var changed = page !== pdfState.page;
+      pdfState.ready = true;
+      pdfState.page = page;
+      updatePdfFooter();
+      if (changed && typeof save === "boolean") schedulePdfSave(save);
     };
     img.onerror = function () {
+      if (pdfState.pendingImage !== img || appState.readerMode !== "pdf") return;
+      pdfState.pendingImage = null;
       loader.className = "pdf-loading hidden";
-      showToast("Error renderizando página " + page);
+      var retry = $("pdf-retry");
+      retry.textContent = "No se pudo mostrar la página " + page + ". Reintentar";
+      retry.className = "pdf-loading";
+      retry.onclick = function () { loadPdfPage(page, save); };
+      if (!pdfState.ready) togglePdfHud(true);
     };
     img.src = pdfPageUrl(page);
   }
@@ -2215,6 +2498,7 @@
   }
 
   function schedulePdfSave(immediate) {
+    if (reading) reading.moved = true;
     if (pdfState.syncTimer) clearTimeout(pdfState.syncTimer);
     if (immediate) { savePdfProgress(true); return; }
     savePdfProgress(false);
@@ -2222,10 +2506,11 @@
   }
 
   function savePdfProgress(pushRemote, notify, afterSave) {
-    if (!pdfState.book || !pdfState.meta) return;
+    if (!pdfState.book || !pdfState.meta || (reading && !pdfState.ready)) return;
     var requestSerial = ++progressRequestSerial;
     var pct = Math.round(((pdfState.page / pdfState.totalPages) * 100) * 100) / 100;
     apiReq("POST", "/api/sync/progress?sync=" + (pushRemote ? "1" : "0"), {
+      progressScope: pdfState.book.scope || "",
       bookId: pdfState.book.id,
       fileId: pdfState.book.fileId,
       format: "pdf",
@@ -2235,6 +2520,7 @@
     }, function (err, res) {
       if(typeof afterSave==="function")afterSave(err,res);
       if (appState.readerMode !== "pdf" || requestSerial !== progressRequestSerial) return;
+      if (reading && pushRemote && !err && res && res.savedLocal) reading.moved = false;
       var label = progressSyncLabel(err, res, pushRemote);
       pdfState.lastSyncLabel = label;
       updatePdfFooter();
@@ -2244,10 +2530,9 @@
 
   function pdfNextPage() {
     if (pdfState.hudOpen) { togglePdfHud(false); return; }
+    if (!pdfState.ready || pdfState.pendingImage) return;
     if (pdfState.page < pdfState.totalPages) {
-      recordReading(true);
-      loadPdfPage(pdfState.page + 1);
-      schedulePdfSave(false);
+      loadPdfPage(pdfState.page + 1, false);
     } else {
       endOffer(pdfState.book);
       schedulePdfSave(true);
@@ -2256,9 +2541,9 @@
 
   function pdfPrevPage() {
     if (pdfState.hudOpen) { togglePdfHud(false); return; }
+    if (!pdfState.ready || pdfState.pendingImage) return;
     if (pdfState.page > 1) {
-      loadPdfPage(pdfState.page - 1);
-      schedulePdfSave(false);
+      loadPdfPage(pdfState.page - 1, false);
     }
   }
 
@@ -2305,8 +2590,7 @@
         rememberJump();
         var pg = parseInt(this.getAttribute("data-pg"), 10);
         togglePdfHud(false);
-        loadPdfPage(pg);
-        schedulePdfSave(true);
+        loadPdfPage(pg, true);
       };
     }
   }
@@ -2318,7 +2602,8 @@
       var panel = $(id);
       return panel && panel.className.indexOf("hidden") < 0 ? panel : null;
     }
-    if (appState.readerMode) return visible("reader-tools") || visible("marks-panel") || visible(appState.readerMode + "-toc-panel");
+    if (appState.readerMode) return visible("reader-tools") || visible("marks-panel") || visible(appState.readerMode + "-toc-panel") ||
+      visible(appState.readerMode === "epub" ? "epub-aa-panel" : "pdf-opt-panel");
     if (visible("detail-modal")) return $("detail-sheet");
     return !pageTurn && $("content").className.indexOf("scrollable")>=0 ? $("content") : null;
   }
@@ -2342,9 +2627,9 @@
     if (pageTurn) {pageTurn(1);return;}
     if (appState.tab === "library") libraryNextPage();
     else if (appState.tab === "collections") {
-      if ((appState.collPage + 1) * 7 < appState.collAll.length) { appState.collPage++; renderCollectionsPage(); }
+      if ((appState.collPage + 1) * catalogPageSize("list", false) < appState.collAll.length) { appState.collPage++; renderCollectionsPage(); }
     } else if (appState.tab === "downloads") {
-      var per = appState.viewMode === "list" ? 7 : 6;
+      var per = catalogPageSize(appState.viewMode, false);
       if ((appState.dlPage + 1) * per < appState.dlAll.length) { appState.dlPage++; renderDownloadsPage(); }
     }
   }
@@ -2404,7 +2689,7 @@
       else openBookModal(last, true);
     };
     $("btn-view-toggle").onclick = toggleViewMode;
-    $("btn-sync-top").onclick = function () { if (!appState.online) reconnect(); else flushPendingSync(true); };
+    $("btn-sync-top").onclick = function () { flushPendingSync(true); };
     $("btn-settings-top").onclick = renderSettingsView;
 
     var tabs = $("main-tabs").getElementsByClassName("nav-item");
@@ -2416,19 +2701,21 @@
     $("detail-close-btn").onclick = closeBookModal;
 
     // EPUB controls
-    $("epub-tap-right").onclick = epubNextPage;
-    $("epub-tap-left").onclick = epubPrevPage;
-    $("epub-tap-center").onclick = function () {
+    $("epub-tap-right").onclick = epubTap(epubNextPage);
+    $("epub-tap-left").onclick = epubTap(epubPrevPage);
+    $("epub-tap-center").onclick = epubTap(function () {
       toggleEpubHud();
       if (!epubState.hudOpen) readerFullscreen(true);
-    };
+    });
     $("epub-back-btn").onclick = closeReaderIfOpen;
     $("epub-sync-btn").onclick = toolMenu;
     $("epub-prev-ch").onclick = function () {
-      if (epubState.chapterIndex > 0) loadEpubChapter(epubState.chapterIndex - 1, 0, function () { scheduleEpubSave(true); });
+      if (epubState.chapterIndex >= epubLinearCount()) leaveEpubNote();
+      else if (epubState.chapterIndex > 0) loadEpubChapter(epubState.chapterIndex - 1, 0, function () { scheduleEpubSave(true); });
     };
     $("epub-next-ch").onclick = function () {
-      if (epubState.meta && epubState.chapterIndex + 1 < epubState.meta.spine.length) {
+      if (epubState.chapterIndex >= epubLinearCount()) leaveEpubNote();
+      else if (epubState.chapterIndex + 1 < epubLinearCount()) {
         loadEpubChapter(epubState.chapterIndex + 1, 0, function () { scheduleEpubSave(true); });
       }
     };
@@ -2465,18 +2752,19 @@
     $("pdf-tap-right").onclick = pdfNextPage;
     $("pdf-tap-left").onclick = pdfPrevPage;
     $("pdf-tap-center").onclick = function () {
+      if (pdfState.book && !pdfState.meta) return;
       togglePdfHud();
       if (!pdfState.hudOpen) readerFullscreen(true);
     };
     $("pdf-back-btn").onclick = closeReaderIfOpen;
     $("pdf-sync-btn").onclick = toolMenu;
-    $("pdf-prev-1").onclick = function () { loadPdfPage(pdfState.page - 1); schedulePdfSave(false); };
-    $("pdf-next-1").onclick = function () { if (pdfState.page < pdfState.totalPages) recordReading(true); loadPdfPage(pdfState.page + 1); schedulePdfSave(false); };
-    $("pdf-prev-10").onclick = function () { loadPdfPage(pdfState.page - 10); schedulePdfSave(true); };
-    $("pdf-next-10").onclick = function () { loadPdfPage(pdfState.page + 10); schedulePdfSave(true); };
+    $("pdf-prev-1").onclick = function () { loadPdfPage(pdfState.page - 1, false); };
+    $("pdf-next-1").onclick = function () { loadPdfPage(pdfState.page + 1, false); };
+    $("pdf-prev-10").onclick = function () { loadPdfPage(pdfState.page - 10, true); };
+    $("pdf-next-10").onclick = function () { loadPdfPage(pdfState.page + 10, true); };
     $("pdf-page-go").onclick = function () {
       var v = parseInt($("pdf-page-input").value, 10);
-      if (!isNaN(v)) { loadPdfPage(v); schedulePdfSave(true); }
+      if (!isNaN(v)) { rememberJump(); loadPdfPage(v, true); }
     };
     $("pdf-opt-btn").onclick = function () { $("pdf-opt-panel").className = "reader-panel"; };
     $("pdf-opt-close").onclick = function () { togglePdfHud(false); readerFullscreen(true); };
@@ -2486,7 +2774,7 @@
     $("pdf-crop-toggle").onclick = function () {
       pdfState.prefs.pdfCrop = !pdfState.prefs.pdfCrop;
       updatePdfOptsDOM();
-      apiReq("POST", "/api/reader-prefs", pdfState.prefs, function () {});
+      saveReaderPrefs({pdfCrop:pdfState.prefs.pdfCrop});
       loadPdfPage(pdfState.page);
     };
     var dpiBtns = $("pdf-opt-panel").getElementsByClassName("seg-btn");
@@ -2496,7 +2784,7 @@
         if (dpi) {
           pdfState.prefs.pdfDpi = dpi;
           updatePdfOptsDOM();
-          apiReq("POST", "/api/reader-prefs", pdfState.prefs, function () {});
+          saveReaderPrefs({pdfDpi:dpi});
           loadPdfPage(pdfState.page);
         }
       };
@@ -2572,7 +2860,18 @@
       }
     });
 
+    var resizeTimer;
     window.addEventListener("resize", function () {
+      clearTimeout(resizeTimer);
+      if (!appState.readerMode) {
+        resizeTimer = setTimeout(function () {
+          if (appState.readerMode || pageTurn) return;
+          if (appState.tab === "home") { fitLibraryStrip(); fitCovers($("home-grid")); }
+          if (appState.tab === "downloads" && $("dl-grid")) renderDownloadsPage();
+          if (appState.tab === "collections" && $("content").getElementsByClassName("list-card").length) renderCollectionsPage();
+          if (appState.tab === "library" && $("lib-results") && document.activeElement !== $("lib-search-input")) fetchLibraryPage();
+        }, 180);
+      }
       if (appState.readerMode === "epub" && epubState.chapterData) {
         var frac = epubState.totalPages > 0 ? (epubState.page / epubState.totalPages) : 0;
         layoutEpubColumns(frac, false, epubState.textAnchor || epubAnchorAtPage());
@@ -2735,33 +3034,47 @@
     if(on)jobs.push(id);
     saveDesk("jobs",jobs,function(){next();if(on)checkJobs();});
   }
-  var checkingJobs=false;
-  function checkJobs(){
-    if(checkingJobs||batch)return;
-    checkingJobs=true;
-    function end(){checkingJobs=false;}
-    command("desk",{},function(err,state){
-      if(err||!state.data.jobs||!state.data.jobs.length)return end();
-      function scan(p){
-        command("mine",{scope:state.scope,page:p,limit:100},function(error,list){
-          if(error)return end();
-          var ready=list.items.filter(function(b){return state.data.jobs.indexOf(b.id)>=0&&b.status==="available"&&b.matchedBookId;});
-          if(!ready.length){if(p*100<list.total)scan(p+1);else end();return;}
-          function take(){
-            if(batch)return end();
-            if(!ready.length){if(p*100<list.total)scan(p+1);else end();return;}
-            var b=ready.shift();
-            apiReq("GET","/api/book/"+b.matchedBookId,null,function(e,res){
-              if(e||!res.online||!res.book.supported)return take();
-              function done(ok){
-                if(!ok)return take();
-                command("finishedJob",{id:b.id,scope:state.scope},function(fail,newState){
-                  if(!fail&&desk&&desk.scope===state.scope)desk.data.jobs=newState.data.jobs;
+  var checkingJobs = false;
+  function checkJobs() {
+    if (checkingJobs || batch) return;
+    checkingJobs = true;
+    var account = accountSerial;
+    function end() { if (account === accountSerial) checkingJobs = false; }
+    command("desk", {}, function (err, state) {
+      if (account !== accountSerial) return;
+      if (err || !state || !state.data || !Array.isArray(state.data.jobs) || !state.data.jobs.length) return end();
+      function scan(p) {
+        command("mine", {scope:state.scope, page:p, limit:100}, function (error, list) {
+          if (account !== accountSerial) return;
+          if (error || !list || !Array.isArray(list.items) || !list.items.length) return end();
+          var ready = list.items.filter(function (b) {
+            return b && state.data.jobs.indexOf(b.id) >= 0 && b.status === "available" && b.matchedBookId;
+          });
+          function take() {
+            if (account !== accountSerial) return;
+            if (batch) return end();
+            if (!ready.length) {
+              if (p * 100 < list.total) scan(p + 1);
+              else end();
+              return;
+            }
+            var b = ready.shift();
+            apiReq("GET", "/api/book/" + b.matchedBookId, null, function (e, res) {
+              if (account !== accountSerial) return;
+              if (e || !res || !res.online || !res.book || !res.book.supported || !(res.book.fileId > 0)) return take();
+              function done(ok) {
+                if (account !== accountSerial) return;
+                if (!ok) return take();
+                command("finishedJob", {id:b.id, scope:state.scope}, function (fail, newState) {
+                  if (account !== accountSerial) return;
+                  if (!fail && desk && desk.scope === state.scope && newState && newState.data && Array.isArray(newState.data.jobs)) {
+                    desk.data.jobs = newState.data.jobs;
+                  }
                   take();
                 });
               }
-              if(res.book.downloaded)done(true);
-              else runBatch([res.book],done,state.scope);
+              if (res.book.downloaded) done(true);
+              else runBatch([res.book], done, state.scope);
             });
           }
           take();
@@ -2867,7 +3180,7 @@
     scan(0);
   }
   function nextVolume(items,b){
-    if(!b.seriesName||b.seriesIndex==null)return null;
+    if(!items||!b.seriesName||b.seriesIndex==null)return null;
     return items.filter(function(item){return item.seriesName&&item.seriesName.toLowerCase()===b.seriesName.toLowerCase()&&Number(item.seriesIndex)===Number(b.seriesIndex)+1;})[0]||null;
   }
   function rankBooks(read,books,fav){
@@ -2950,8 +3263,17 @@
   }
 
   var jumps=[], toolsSerial=0, fontReady="",fontPending="";
-  function toolPane(html,buttons){
+  var activeSearch = null;
+  function stopToolRequest() {
     toolsSerial++;
+    var request = activeSearch;
+    activeSearch = null;
+    if (request && request.abort) {
+      try { request.abort(); } catch (ignored) {}
+    }
+  }
+  function toolPane(html,buttons){
+    stopToolRequest();
     var node=$("reader-tools");
     node.className="reader-drawer";
     node.innerHTML='<div class="paper">'+key("exitTool","Volver al libro")+html+'</div>';
@@ -2960,7 +3282,7 @@
     Object.keys(buttons).forEach(function(id){if($(id))$(id).onclick=buttons[id];});
   }
   function closeTool(){
-    toolsSerial++;
+    stopToolRequest();
     $("reader-tools").className="reader-drawer hidden";
     if(appState.readerMode==="epub")toggleEpubHud(false);
     if(appState.readerMode==="pdf")togglePdfHud(false);
@@ -2973,7 +3295,7 @@
     var pos=jumps.pop();
     if(!pos)return;
     closeTool();
-    if(pos.page){loadPdfPage(pos.page);schedulePdfSave(true);}
+    if(pos.page){loadPdfPage(pos.page, true);}
     else loadEpubChapter(pos.chapter,pos.fraction,function(){scheduleEpubSave(true);},pos.cfi);
   }
   function toolMenu(){
@@ -3006,7 +3328,7 @@
         html+=row("result"+i,hit.label||"Capítulo "+(hit.index+1),hit.snippet);
         buttons["result"+i]=function(){
           rememberJump();closeTool();
-          if(pdf){loadPdfPage(hit.index+1);schedulePdfSave(true);}
+          if(pdf){loadPdfPage(hit.index+1, true);}
           else loadEpubChapter(hit.index,0,function(){scheduleEpubSave(true);},null,null,q);
         };
       });
@@ -3018,9 +3340,13 @@
       var token=toolsSerial;
       function step(){
         if(token!==toolsSerial)return;
-        apiReq("GET","/api/tools?op=find&file="+file+"&start="+next+"&q="+encodeURIComponent(q),null,function(err,data){
+        activeSearch = apiReq("GET","/api/tools?op=find&file="+file+"&start="+next+"&q="+encodeURIComponent(q),null,function(err,data){
           if(token!==toolsSerial)return;
+          activeSearch = null;
           if(err){back();showToast(err);return;}
+          if(!Array.isArray(data.hits) || !(data.total >= 0) || !(data.next >= 0) || (data.next <= next && next < data.total)) {
+            back();showToast("Búsqueda incompleta. Vuelve a intentarlo.");return;
+          }
           next=data.next;total=data.total;results=results.concat(data.hits);
           if(next>=total||results.length>=(page+1)*4)draw(page);
           else setTimeout(step,0);
@@ -3056,14 +3382,42 @@
       }
     });
   }
+  function belowTapZones(fn) {
+    var zones = ["left", "center", "right"].map(function (side) { return $("epub-tap-" + side); });
+    var previous = zones.map(function (zone) { return zone.style.pointerEvents; });
+    zones.forEach(function (zone) { zone.style.pointerEvents = "none"; });
+    try { return fn(); }
+    finally { zones.forEach(function (zone, i) { zone.style.pointerEvents = previous[i]; }); }
+  }
+
+  function epubTap(action) {
+    return function (event) {
+      if (epubState.loading || !epubState.chapterData) return;
+      if (!epubState.hudOpen && event && document.elementFromPoint && typeof event.clientX === "number") {
+        var node = belowTapZones(function () { return document.elementFromPoint(event.clientX, event.clientY); });
+        var cols = $("epub-columns");
+        if (node && cols.contains(node)) {
+          while (node && node !== cols) {
+            if (node.tagName === "A" && node.getAttribute("data-epub-spine") !== null && node.onclick) {
+              node.onclick(event);
+              return;
+            }
+            node = node.parentNode;
+          }
+        }
+      }
+      action();
+    };
+  }
+
   function wordAt(x,y){
-    var zones=["left","center","right"].map(function(side){return $("epub-tap-"+side);});
-    zones.forEach(function(el){el.style.pointerEvents="none";});
-    var range;
-    try{
-      if(document.caretRangeFromPoint)range=document.caretRangeFromPoint(x,y);
-      else if(document.caretPositionFromPoint){var p=document.caretPositionFromPoint(x,y);if(p)range={startContainer:p.offsetNode,startOffset:p.offset};}
-    }finally{zones.forEach(function(el){el.style.pointerEvents="";});}
+    var range = belowTapZones(function () {
+      if (document.caretRangeFromPoint) return document.caretRangeFromPoint(x,y);
+      if (document.caretPositionFromPoint) {
+        var p=document.caretPositionFromPoint(x,y);
+        if (p) return {startContainer:p.offsetNode,startOffset:p.offset};
+      }
+    });
     if(!range||range.startContainer.nodeType!==3||!$("epub-columns").contains(range.startContainer))return "";
     var s=range.startContainer.nodeValue,i=range.startOffset;
     return (s.slice(0,i).match(/[A-Za-zÀ-ÿ]+$/)||[""])[0]+(s.slice(i).match(/^[A-Za-zÀ-ÿ]+/)||[""])[0];
@@ -3085,7 +3439,7 @@
       '<h3>Texto</h3>'+key("type","Fuentes")+key("align",prefs.ragged?"A la izquierda":"Justificado")+key("split",prefs.noHyphens?"Sin guiones":"Guiones auto"):"")+'<h3>Progreso</h3>';
     function apply(refresh){
       if(epub){applyNight("epub",prefs);saveEpubPrefsAndReflow();}
-      else {apiReq("POST","/api/reader-prefs",prefs,function(){});updatePdfFooter();}
+      else {saveReaderPrefs({footer:prefs.footer});updatePdfFooter();}
       if(refresh)readerDesign();else closeTool();
     }
     function profile(night,size,line,margin){
@@ -3276,11 +3630,14 @@
   function catchUp(){
     if(flushing)return;
     flushing=true;
+    var account = accountSerial;
     apiReq("GET","/api/health",null,function(err,h){
+      if(account!==accountSerial)return;
       if(err||!h.hasAuth||!h.pendingSync){flushing=false;return;}
       apiReq("POST","/api/sync/flush",{},function(e,res){
+        if(account!==accountSerial)return;
         flushing=false;syncTrouble=!!e||!!res.pendingSync;
-        if(!e)updateSyncBadge(res.pendingSync);
+        if(res&&typeof res.pendingSync==="number")updateSyncBadge(res.pendingSync);
       });
     });
   }
@@ -3351,6 +3708,7 @@
         setTimeout(startupUpdate,3500);setInterval(catchUp,120000);
         setTimeout(checkJobs,6000); setInterval(checkJobs,300000);
         appState.health = health;
+        if (health.storageWarning) showToast("Revisa el almacenamiento. " + health.storageWarning, 12000);
         appState.viewMode = (health.viewMode === "list") ? "list" : "grid";
         updateSyncBadge(health.pendingSync || 0);
         if (!health.hasAuth && (!health.downloads || health.downloads === 0)) {

@@ -632,7 +632,7 @@ html, body {
   font-size: 24px;
   font-weight: 700;
   line-height: 1.25;
-  max-height: 6em;
+  max-height: 5em;
   overflow: hidden;
   margin-bottom: 12px;
 }
@@ -1443,6 +1443,7 @@ html, body {
   vertical-align: middle;
 }
 
+#pdf-retry { z-index:620; color:#000; cursor:pointer; }
 .pdf-loading {
   position: absolute;
   top: 50%;
@@ -1541,3 +1542,93 @@ html, body {
   .month th {font-size:17px;}
   #settings-menu p {font-size:17px;}
 }
+
+/* E-ink catalog on short displays. Keep touch targets and the fixed pager
+   visible while the reader measures the space left for covers. */
+.hero-main, .detail-top, .list-card, .search-row { table-layout:fixed; }
+.hero-title, .detail-info, .cover-placeholder, .status-line { word-wrap:break-word; }
+#lib-picker { width:100%; }
+.list-card-body { overflow:hidden; }
+.list-card-title, .list-card-sub { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.search-btn-cell:first-child { width:258px; padding-right:12px; }
+.tile-cover-box img, .hero-cover img, .detail-cover-wrap img, .row-thumb img { object-fit:contain; background:#fff; }
+#delete-confirm p { margin-bottom:16px; }
+@media (max-width:990px), (max-height:1199px) {
+  .content { top:72px; bottom:80px; padding:12px 16px 8px; }
+  .topbar { height:72px; padding:0 16px; }
+  .brand-name { font-size:26px; }
+  .brand-mark { display:none; }
+  .icon-btn { width:50px; height:50px; line-height:44px; margin-left:6px; border-radius:12px; }
+  .icon-btn svg { width:28px; height:28px; }
+  .pill-offline { font-size:15px; padding:3px 6px; margin-left:4px; }
+  .bottom-nav { height:80px; }
+  .nav-item { padding:5px 2px; font-size:16px; }
+  .nav-item svg { width:29px; height:29px; margin-bottom:3px; }
+  .pager { height:68px; bottom:80px; padding:0 14px; table-layout:fixed; }
+  .pager-center { font-size:18px; }
+  .pager-left, .pager-right { width:148px; }
+  .shell .btn, .modal .btn, .link-btn, .select, .chip, .lib-pill {
+    font-size:18px; padding:9px 12px; min-height:46px;
+  }
+  .lib-strip, .toolbar, .search-row, .section-head { margin-bottom:8px; }
+  .lib-pill { margin-bottom:0; }
+  .search-btn-cell { width:104px; }
+  .search-btn-cell:first-child { width:202px; padding-right:8px; }
+  .search-input-cell { padding-right:8px; }
+  .toolbar .input { height:46px; font-size:18px; padding:8px; }
+  .hero-card { padding:12px; margin-bottom:10px; }
+  .hero-top-bar { margin-bottom:8px; }
+  .hero-eyebrow, .hero-switch-idx { font-size:17px; }
+  .mini-arrow { width:44px; height:44px; line-height:36px; }
+  .hero-cover-cell, .hero-cover { width:116px; }
+  .hero-cover { height:176px; }
+  .hero-body { padding-left:14px; }
+  .hero-title { font-size:23px; margin-bottom:4px; }
+  .hero-author, .progress-row { font-size:18px; margin-bottom:6px; }
+  .hero-actions { margin-top:8px; }
+  .hero-actions .btn { margin-right:6px; padding:8px; font-size:16px; }
+  .section-title { font-size:23px; }
+  .book-grid { margin:0 -6px; }
+  .book-tile { padding:0 6px 10px; }
+  .tile-title { margin-top:5px; font-size:18px; }
+  .tile-author { margin-top:2px; font-size:16px; }
+  .tile-badge-fmt,.tile-badge-dl,.tile-badge-read { font-size:15px; padding:3px 6px; }
+  .cover-placeholder { padding:42px 8px 8px; }
+  .cover-placeholder-title { font-size:17px; }
+  .cover-placeholder-author { font-size:15px; }
+  .row-thumb-cell { width:58px; }
+  .row-thumb { width:52px; height:76px; }
+  .book-row { padding:8px 0; }
+  .row-info { padding:0 8px; }
+  .row-title, .list-card-title { font-size:21px; }
+  .row-sub, .list-card-sub, .row-pct { font-size:17px; }
+  .row-right { width:104px; }
+  .row-pill { font-size:14px; padding:3px 5px; }
+  .list-card { padding:10px 16px; margin-bottom:8px; }
+  .modal-sheet { padding:12px 14px 20px; left:12px; right:12px; }
+  .detail-title { font-size:25px; }
+  .detail-author, .detail-desc, .detail-meta { font-size:19px; }
+  .detail-cover-cell, .detail-cover-wrap { width:124px; }
+  .detail-cover-wrap { height:184px; }
+  .detail-info { padding-left:14px; }
+  .detail-desc { max-height:154px; }
+}
+@media (max-width:660px) {
+  .brand-name { font-size:22px; }
+  .pill-offline { display:block; font-size:13px; margin-left:0; margin-top:2px; width:fit-content; }
+  .chip { font-size:16px; margin-right:4px; }
+  .search-btn-cell:first-child { width:178px; }
+  .search-row .btn { font-size:16px; padding:8px 4px; }
+  .hero-actions .btn { margin-right:4px; padding:8px 5px; }
+  .detail-sub-left .btn { font-size:16px; margin:4px 0; }
+  .nav-item { font-size:14px; }
+}
+
+.hero-cover .cover-placeholder { padding:14px 8px; }
+.hero-cover .cover-placeholder-title { max-height:5em; }
+.hero-cover .cover-placeholder-author { white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+.row-thumb .cover-placeholder { padding:6px; }
+.row-thumb .cover-placeholder-title { font-size:15px; max-height:3.75em; }
+.row-thumb .cover-placeholder-author, .tile-cover-box .cover-placeholder-author { display:none; }
+.tile-cover-box .cover-placeholder { padding-bottom:6px; }
+.tile-cover-box .cover-placeholder-title { max-height:100%; overflow:hidden; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; }

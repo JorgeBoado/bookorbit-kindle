@@ -95,6 +95,10 @@ func (m readingMark) valid(format string) bool {
 	return m.Page == nil && len(m.CFI) > 0 && len(m.CFI) <= 2000 && len(m.Text) <= 16000
 }
 
+func (s *Server) marksPath(b *LocalBook, scope string) string {
+	return filepath.Join(s.state.dataDir, "marks", fmt.Sprintf("%d-%d-%x.json", b.BookID, b.FileID, []byte(scope)))
+}
+
 func (s *Server) handleMarks(w http.ResponseWriter, r *http.Request) {
 	fileID, _ := strconv.Atoi(r.URL.Query().Get("fileId"))
 	s.syncWriteMu.Lock()
@@ -108,7 +112,12 @@ func (s *Server) handleMarks(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "Abre la cuenta de esta descarga")
 		return
 	}
-	path := filepath.Join(s.state.dataDir, "marks", fmt.Sprintf("%d-%d-%x.json", b.BookID, b.FileID, []byte(b.ProgressScope)))
+	params := r.URL.Query()
+	if params.Has("scope") && (params.Get("scope") != b.ProgressScope || params.Get("bookId") != keyFor(b.BookID)) {
+		writeErr(w, 409, "La descarga ha cambiado. Vuelve a abrir el libro.")
+		return
+	}
+	path := s.marksPath(b, b.ProgressScope)
 	var marks []readingMark
 	if err := readReadingFile(path, &marks); err != nil {
 		writeErr(w, 500, err.Error())
@@ -148,6 +157,26 @@ func (s *Server) handleMarks(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" && r.URL.Query().Get("sync") == "1" && b.ProgressScope != "" {
 		synced = s.syncMarks(b, &marks, path) == nil
 	}
+	// Linking a position is not consent to upload pre-existing highlights.
+	// Keep legacy files separate and merge them for display only.
+	if b.LinkedLegacy && b.ProgressScope != "" {
+		var legacy []readingMark
+		if err := readReadingFile(s.marksPath(b, ""), &legacy); err != nil {
+			writeErr(w, 500, "No se pudieron leer las marcas anteriores")
+			return
+		}
+		known := map[string]bool{}
+		for _, m := range marks {
+			known[m.key()] = true
+		}
+		for _, m := range legacy {
+			if !known[m.key()] && m.valid(b.Format) {
+				m.ID = 0
+				marks = append(marks, m)
+				known[m.key()] = true
+			}
+		}
+	}
 	writeJSON(w, 200, map[string]any{"items": marks, "synced": synced, "localOnly": b.ProgressScope == ""})
 }
 
@@ -167,10 +196,20 @@ func (s *Server) syncMarks(b *LocalBook, marks *[]readingMark, path string) erro
 		if err := s.client.doJSON("GET", base+query, nil, &remote); err != nil {
 			return err
 		}
+		if remote == nil {
+			return fmt.Errorf("lista de marcas incompleta")
+		}
 		known := map[string]bool{}
+		unresolved := map[int]bool{}
 		for _, m := range remote {
-			if m.valid(b.Format) && m.ID > 0 && (m.Text != "") == (kind == "annotations") {
+			if m.ID <= 0 {
+				return fmt.Errorf("marca sin identificador")
+			}
+			if m.valid(b.Format) && (m.Text != "") == (kind == "annotations") {
 				known[m.key()] = true
+			} else {
+				// Other readers can return a mark with no compatible position.
+				unresolved[m.ID] = true
 			}
 		}
 		merged := make([]readingMark, 0)
@@ -179,7 +218,13 @@ func (s *Server) syncMarks(b *LocalBook, marks *[]readingMark, path string) erro
 				merged = append(merged, m)
 				continue
 			}
-			if m.ID != 0 || known[m.key()] {
+			if known[m.key()] {
+				continue
+			}
+			if m.ID != 0 {
+				if unresolved[m.ID] {
+					merged = append(merged, m)
+				}
 				continue
 			}
 			payload := map[string]any{"bookFileId": b.FileID}

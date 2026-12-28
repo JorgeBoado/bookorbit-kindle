@@ -24,6 +24,7 @@ jobs:
           cp /etc/ssl/certs/ca-certificates.crt cacerts.pem
           go test -race ./...
           go vet ./...
+          go build -trimpath -o "$RUNNER_TEMP/bookorbitd-host" .
           CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -o "$RUNNER_TEMP/bookorbitd-armhf" .
       - name: Check reader and installer
         run: |
@@ -33,8 +34,22 @@ jobs:
           node test_epub_positions.js
           node test_reader_state.js
           node test_kindle_tools.js
+          node test_browser.js
+          BOOKORBIT_DAEMON="$RUNNER_TEMP/bookorbitd-host" node test_session.js
           bash -n build.sh
           bash -n kindle/install_to_kindle.sh
-          python3 -m py_compile test_e2e.py
-          python3 kindle/make_scriptlet.py "$RUNNER_TEMP/BookOrbit.sh"
-          sh -n "$RUNNER_TEMP/BookOrbit.sh"
+          python3 -m py_compile test_e2e.py test_webkit.py
+          python3 -m unittest -v test_install test_launcher
+      - name: Validate the generated ARM update on a temporary volume
+        run: |
+          mkdir -p dist/bookorbit/bin
+          cp "$RUNNER_TEMP/bookorbitd-armhf" dist/bookorbit/bin/bookorbitd
+          python3 kindle/package_update.py --prepare-ui
+          python3 kindle/make_scriptlet.py dist/BookOrbit.sh
+          sh -n dist/BookOrbit.sh
+          export BOOKORBIT_TEST_UPDATE="$RUNNER_TEMP/test-update.zip"
+          export BOOKORBIT_TEST_EPUB="$RUNNER_TEMP/test.epub"
+          python3 kindle/package_update.py --output "$BOOKORBIT_TEST_UPDATE"
+          python3 -c 'from test_e2e import make_sample_epub; import os; make_sample_epub(os.environ["BOOKORBIT_TEST_EPUB"])'
+          cd backend
+          go test -count=1 -run '^(TestUpdate|TestLocalEPUBSample)$' ./...

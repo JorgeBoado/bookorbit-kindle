@@ -119,7 +119,7 @@ def render_bookorbit_icon() -> bytes:
     return make_png_gray(w, h, px)
 
 
-SCRIPTLET_TEMPLATE = """#!/bin/sh
+SCRIPTLET_TEMPLATE = r"""#!/bin/sh
 # Name: BookOrbit
 # Author: BookOrbit Kindle
 # Icon: data:image/png;base64,{icon_b64}
@@ -135,95 +135,161 @@ DB="/var/local/appreg.db"
 PID_FILE="/tmp/bookorbitd.pid"
 LOG_FILE="/tmp/bookorbitd.log"
 SESSION_FILE="$LOCAL_DIR/local-session"
-SESSION_CREATED=0
-
-mkdir -p "$LOCAL_DIR" "$DATA_DIR/books" "$DATA_DIR/covers" "/tmp/bookorbit_cache"
-
-# Keep the Mesquite API capability off the USB-visible partition.
-if [ ! -s "$SESSION_FILE" ]; then
-    (umask 077; cat /proc/sys/kernel/random/uuid > "$SESSION_FILE".tmp) || exit 1
-    mv -f "$SESSION_FILE".tmp "$SESSION_FILE" || exit 1
-    SESSION_CREATED=1
-fi
-SESSION="$(cat "$SESSION_FILE")" || exit 1
-case "$SESSION" in
-    ""|*[!0-9a-f-]*) exit 1 ;;
-esac
-[ "${{#SESSION}}" -eq 36 ] || exit 1
-
-# Sync binary and isolated mupdf bundle to /var/local (ext4 with exec permissions)
-if [ -f "$SRC_BIN/bookorbitd" ]; then
-    # Stop running daemon before replacing binary if changed
-    if [ ! -f "$LOCAL_DIR/bookorbitd" ] || ! cmp -s "$SRC_BIN/bookorbitd" "$LOCAL_DIR/bookorbitd"; then
-        if [ -f "$PID_FILE" ]; then
-            kill "$(cat "$PID_FILE")" 2>/dev/null || true
-            sleep 1
-        fi
-        killall bookorbitd 2>/dev/null || true
-        cp -f "$SRC_BIN/bookorbitd" "$LOCAL_DIR/bookorbitd"
-        chmod +x "$LOCAL_DIR/bookorbitd"
-    fi
-fi
-
-# Sync fbink binary for lockscreen book covers
-if [ -f "$SRC_BIN/fbink" ]; then
-    if [ ! -f "$LOCAL_DIR/fbink" ] || ! cmp -s "$SRC_BIN/fbink" "$LOCAL_DIR/fbink"; then
-        cp -f "$SRC_BIN/fbink" "$LOCAL_DIR/fbink"
-        chmod +x "$LOCAL_DIR/fbink"
-    fi
-fi
-
-# Sync Mesquite UI files (and restart cached Mesquite webview if UI changed)
+SESSION_CHANGED=0
 UI_CHANGED=0
-if [ -d "$SRC_UI" ]; then
-    if [ ! -f "$TARGET_UI/.version" ] || ! cmp -s "$SRC_UI/.version" "$TARGET_UI/.version" || ! cmp -s "$SRC_UI/app.js" "$TARGET_UI/app.js" || ! cmp -s "$SRC_UI/style.css" "$TARGET_UI/style.css" || ! cmp -s "$SRC_UI/index.html" "$TARGET_UI/index.html"; then
-        UI_CHANGED=1
+BINARY_CHANGED=0
+mkdir -p "$LOCAL_DIR" "$DATA_DIR/books" "$DATA_DIR/covers" /tmp/bookorbit_cache || exit 1
+
+# Serialize double taps without leaving a permanent lock after a crash.
+LOCK="/tmp/bookorbit-launch"
+if ! mkdir "$LOCK" 2>/dev/null; then
+    # A previous launch may have stopped between mkdir and writing pid.
+    # Give a concurrent launcher one second to finish that small window.
+    if [ ! -s "$LOCK/pid" ]; then sleep 1; fi
+    owner="$(cat "$LOCK/pid" 2>/dev/null)" || owner=""
+    case "$owner" in
+        ''|*[!0-9]*) ;;
+        *) [ ! -d "/proc/$owner" ] || exit 0 ;;
+    esac
+    rm -f "$LOCK/pid" && rmdir "$LOCK" && mkdir "$LOCK" || exit 1
+fi
+STAGE="$LOCAL_DIR/.launch-$$"
+cleanup_launch() {
+    rm -rf "$STAGE"
+    rm -f "$LOCK/pid"
+    rmdir "$LOCK" 2>/dev/null || true
+}
+trap cleanup_launch EXIT
+trap 'exit 1' HUP INT TERM
+echo "$$" > "$LOCK/pid" || exit 1
+mkdir -m 700 "$STAGE" || exit 1
+
+# Validate the complete UUID shape expected by the daemon. A truncated
+# installation-local file can be recreated without touching user credentials.
+valid_session() {
+    case "$1" in
+        *[!0-9a-f-]*) return 1 ;;
+        ????????-????-????-????-????????????) ;;
+        *) return 1 ;;
+    esac
+    [ "$(printf '%s' "$1" | tr -d '-' | wc -c)" -eq 32 ]
+}
+SESSION="$(cat "$SESSION_FILE" 2>/dev/null)" || SESSION=""
+if ! valid_session "$SESSION"; then
+    SESSION="$(cat /proc/sys/kernel/random/uuid)" || exit 1
+    valid_session "$SESSION" || exit 1
+    (umask 077; printf '%s\n' "$SESSION" > "$STAGE/local-session") || exit 1
+    SESSION_CHANGED=1
+fi
+printf 'window.BOOKORBIT_LOCAL_SESSION = "%s";\n' "$SESSION" > "$STAGE/session.js" || exit 1
+
+# Recover the prior UI if a reboot interrupted the two directory renames.
+if [ ! -d "$TARGET_UI" ] && [ -d "$LOCAL_DIR/ui.previous" ]; then
+    mv "$LOCAL_DIR/ui.previous" "$TARGET_UI" || exit 1
+fi
+FILES="app.js style.css config.xml index.html assets/inter.ttf assets/inter-OFL.txt assets/libre-baskerville.ttf assets/libre-baskerville-OFL.txt"
+if [ -f "$SRC_UI/.version" ]; then FILES="$FILES .version"; fi
+for file in $FILES; do
+    [ -s "$SRC_UI/$file" ] || exit 1
+    cmp -s "$SRC_UI/$file" "$TARGET_UI/$file" || UI_CHANGED=1
+done
+if ! cmp -s "$STAGE/session.js" "$TARGET_UI/session.js"; then
+    SESSION_CHANGED=1
+    UI_CHANGED=1
+fi
+if [ "$UI_CHANGED" -eq 1 ]; then
+    mkdir -p "$STAGE/ui/assets" "$(dirname "$TARGET_UI")" || exit 1
+    for file in $FILES; do
+        cp "$SRC_UI/$file" "$STAGE/ui/$file" || exit 1
+        cmp -s "$SRC_UI/$file" "$STAGE/ui/$file" || exit 1
+    done
+    mv "$STAGE/session.js" "$STAGE/ui/session.js" || exit 1
+fi
+
+# Stage changed executables on ext4 before stopping a working daemon.
+[ -s "$SRC_BIN/bookorbitd" ] || exit 1
+for tool in bookorbitd fbink; do
+    [ -s "$SRC_BIN/$tool" ] || continue
+    if [ ! -x "$LOCAL_DIR/$tool" ] || ! cmp -s "$SRC_BIN/$tool" "$LOCAL_DIR/$tool"; then
+        cp "$SRC_BIN/$tool" "$STAGE/$tool" || exit 1
+        cmp -s "$SRC_BIN/$tool" "$STAGE/$tool" || exit 1
+        chmod 755 "$STAGE/$tool" || exit 1
+        if [ "$tool" = bookorbitd ]; then BINARY_CHANGED=1; fi
     fi
-    rm -rf "$TARGET_UI"
-    cp -r "$SRC_UI" "$TARGET_UI" || exit 1
-fi
+done
 
-# Only the installed Mesquite application receives the token.
-printf 'window.BOOKORBIT_LOCAL_SESSION = "%s";\n' "$SESSION" > "$TARGET_UI/session.js" || exit 1
-if [ "$SESSION_CREATED" -eq 1 ] && [ -f "$PID_FILE" ]; then
-    killall bookorbitd 2>/dev/null || true
-    rm -f "$PID_FILE"
+# A reused PID is not evidence that BookOrbit owns a process.
+bookorbit_running() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    case "$(readlink "/proc/$1/exe" 2>/dev/null)" in
+        "$LOCAL_DIR/bookorbitd"|"$LOCAL_DIR/bookorbitd (deleted)") return 0 ;;
+    esac
+    return 1
+}
+OLD_PID="$(cat "$PID_FILE" 2>/dev/null)" || OLD_PID=""
+if ! bookorbit_running "$OLD_PID"; then
+    OLD_PID=""
+    for pid in $(pidof bookorbitd 2>/dev/null); do
+        if bookorbit_running "$pid"; then OLD_PID="$pid"; break; fi
+    done
 fi
-
-if [ "$UI_CHANGED" -eq 1 ] || [ "$SESSION_CREATED" -eq 1 ]; then
-    killall mesquite 2>/dev/null || true
-    sleep 1
+if [ -n "$OLD_PID" ] && { [ "$BINARY_CHANGED" -eq 1 ] || [ "$SESSION_CHANGED" -eq 1 ]; }; then
+    kill "$OLD_PID" 2>/dev/null || true
+    attempts=0
+    while bookorbit_running "$OLD_PID"; do
+        [ "$attempts" -lt 10 ] || exit 1
+        sleep 1
+        attempts=$((attempts+1))
+    done
+    OLD_PID=""
 fi
+for tool in bookorbitd fbink local-session; do
+    if [ -f "$STAGE/$tool" ]; then mv -f "$STAGE/$tool" "$LOCAL_DIR/$tool" || exit 1; fi
+done
 
-# Start local bookorbitd daemon if not already running
-NEED_START=1
-if [ -f "$PID_FILE" ]; then
-    OLD_PID="$(cat "$PID_FILE" 2>/dev/null)"
-    if [ -n "$OLD_PID" ] && [ -d "/proc/$OLD_PID" ]; then
-        NEED_START=0
+if [ "$UI_CHANGED" -eq 1 ]; then
+    if [ -d "$TARGET_UI" ]; then
+        rm -rf "$LOCAL_DIR/ui.previous" || exit 1
+        mv "$TARGET_UI" "$LOCAL_DIR/ui.previous" || exit 1
     fi
+    if ! mv "$STAGE/ui" "$TARGET_UI"; then
+        if [ -d "$LOCAL_DIR/ui.previous" ]; then mv "$LOCAL_DIR/ui.previous" "$TARGET_UI"; fi
+        exit 1
+    fi
+    # Invalidate this app's webview only, leaving other Mesquite apps alone.
+    for pid in $(pidof mesquite 2>/dev/null); do
+        args="$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" || continue
+        case "$args" in
+            *" -l $APP_ID "*) kill "$pid" 2>/dev/null || true ;;
+        esac
+    done
 fi
 
-if [ "$NEED_START" -eq 1 ]; then
-    nohup "$LOCAL_DIR/bookorbitd" \\
-        -addr 127.0.0.1:4242 \\
-        -session-file "$SESSION_FILE" \\
-        -data "$DATA_DIR" \\
-        -cache /tmp/bookorbit_cache \\
-        -mupdf "$SRC_BIN/mupdf" \\
-        -fbink "$LOCAL_DIR/fbink" \\
+if [ -z "$OLD_PID" ]; then
+    nohup "$LOCAL_DIR/bookorbitd" \
+        -addr 127.0.0.1:4242 \
+        -session-file "$SESSION_FILE" \
+        -data "$DATA_DIR" \
+        -cache /tmp/bookorbit_cache \
+        -mupdf "$SRC_BIN/mupdf" \
+        -fbink "$LOCAL_DIR/fbink" \
         >"$LOG_FILE" 2>&1 &
-    echo $! > "$PID_FILE"
+    OLD_PID=$!
     sleep 1
+    bookorbit_running "$OLD_PID" || exit 1
 fi
+echo "$OLD_PID" > "$PID_FILE" || exit 1
 
 # Register Mesquite WAF app in appreg.db
-sqlite3 "$DB" <<EOF
+sqlite3 -bail "$DB" <<EOF || exit 1
+.timeout 3000
+BEGIN IMMEDIATE;
 INSERT OR IGNORE INTO interfaces(interface) VALUES('application');
 INSERT OR IGNORE INTO handlerIds(handlerId) VALUES('$APP_ID');
 INSERT OR REPLACE INTO properties(handlerId,name,value) VALUES('$APP_ID','lipcId','$APP_ID');
 INSERT OR REPLACE INTO properties(handlerId,name,value) VALUES('$APP_ID','command','/usr/bin/mesquite -l $APP_ID -c file://$TARGET_UI/');
 INSERT OR REPLACE INTO properties(handlerId,name,value) VALUES('$APP_ID','supportedOrientation','U');
+COMMIT;
 EOF
 
 nohup lipc-set-prop com.lab126.appmgrd start app://$APP_ID >/dev/null 2>&1 &
@@ -235,7 +301,7 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     png = render_bookorbit_icon()
     b64 = base64.b64encode(png).decode("ascii")
-    script = SCRIPTLET_TEMPLATE.format(icon_b64=b64)
+    script = SCRIPTLET_TEMPLATE.replace("{icon_b64}", b64)
     with open(out_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(script)
     os.chmod(out_path, 0o755)

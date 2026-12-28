@@ -29,6 +29,7 @@ type PdfMeta struct {
 }
 
 type PdfManager struct {
+	filesMu    sync.RWMutex // serialize eviction against visible renders and metadata reads
 	cacheDir   string
 	mupdfDir   string // optional isolated musl mupdf bundle dir on Kindle
 	mu         sync.Mutex
@@ -81,9 +82,63 @@ func (pm *PdfManager) mutoolCmd(ctx context.Context, args ...string) *exec.Cmd {
 }
 
 var pagesLineRe = regexp.MustCompile(`(?m)^Pages:\s*(\d+)`)
-var outlineLineRe = regexp.MustCompile(`^(\t*)"([^"]*)"\s+#page=(\d+)`)
+var outlineLineRe = regexp.MustCompile(`^([-+|]?)(\t*)("(?:[^"\\]|\\.)*")\s+#page=(\d+)(?:[&\s]|$)`)
+
+// MuPDF prefixes each entry with -, + or | and one tab per level,
+// including the root. Some older releases only emit indentation.
+func parsePDFOutline(raw string, pageCount int) []PdfTOCItem {
+	var toc []PdfTOCItem
+	for _, line := range strings.Split(raw, "\n") {
+		m := outlineLineRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		pg, err := strconv.Atoi(m[4])
+		if err != nil || pg < 1 || pg > pageCount {
+			continue
+		}
+		title, err := strconv.Unquote(m[3])
+		if err != nil {
+			title = m[3][1 : len(m[3])-1]
+		}
+		level := len(m[2])
+		if m[1] != "" && level > 0 {
+			level--
+		}
+		if title = strings.TrimSpace(title); title != "" {
+			toc = append(toc, PdfTOCItem{Title: title, Page: pg, Level: level})
+		}
+	}
+	return toc
+}
+
+// A later download can reuse the same numeric file ID for different content.
+// Cancel background jobs and wait until they can no longer repopulate the cache.
+func (pm *PdfManager) clearCache(fileID int) error {
+	pm.filesMu.Lock()
+	defer pm.filesMu.Unlock()
+	pm.scheduleMu.Lock()
+	pm.generation++
+	pm.pending = nil
+	if pm.prefetchCancel != nil {
+		pm.prefetchCancel()
+	}
+	pm.scheduleMu.Unlock()
+	pm.renderSlot <- struct{}{}
+	defer func() { <-pm.renderSlot }()
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if fileID == 0 {
+		clear(pm.metaCache)
+		return os.RemoveAll(pm.cacheDir)
+	}
+	delete(pm.metaCache, fileID)
+	return os.RemoveAll(filepath.Join(pm.cacheDir, strconv.Itoa(fileID)))
+}
 
 func (pm *PdfManager) GetMeta(fileID int, pdfPath string) (*PdfMeta, error) {
+	pm.filesMu.RLock()
+	defer pm.filesMu.RUnlock()
 	pm.mu.Lock()
 	if m, ok := pm.metaCache[fileID]; ok {
 		pm.mu.Unlock()
@@ -122,19 +177,7 @@ func (pm *PdfManager) GetMeta(fileID int, pdfPath string) (*PdfMeta, error) {
 	// 2. Outline / TOC via mutool show outline (best effort)
 	var toc []PdfTOCItem
 	if outO, errO := pm.mutoolCmd(ctx, "show", pdfPath, "outline").Output(); errO == nil {
-		for _, line := range strings.Split(string(outO), "\n") {
-			line = strings.TrimRight(line, "\r")
-			if m := outlineLineRe.FindStringSubmatch(line); len(m) >= 4 {
-				pg, _ := strconv.Atoi(m[3])
-				if pg >= 1 && pg <= pageCount {
-					toc = append(toc, PdfTOCItem{
-						Title: m[2],
-						Page:  pg,
-						Level: len(m[1]),
-					})
-				}
-			}
-		}
+		toc = parsePDFOutline(string(outO), pageCount)
 	}
 
 	meta := &PdfMeta{
@@ -156,11 +199,23 @@ func (pm *PdfManager) pageCachePath(fileID, page, dpi int, crop bool) string {
 	return filepath.Join(pm.cacheDir, fmt.Sprintf("%d", fileID), fmt.Sprintf("p%d_%d_%s.png", page, dpi, cropTag))
 }
 
+// Interrupted writes from older installations can leave a non-empty PNG
+// with an incomplete page. Avoid expanding the image on every cache hit.
+func validPDFPage(data []byte) bool {
+	if !bytes.HasSuffix(data, []byte("\x00\x00\x00\x00IEND\xae\x42\x60\x82")) {
+		return false
+	}
+	size, err := png.DecodeConfig(bytes.NewReader(data))
+	return err == nil && size.Width > 0 && size.Height > 0 && size.Width <= 2601 && size.Height <= 3201
+}
+
 func (pm *PdfManager) RenderPage(fileID int, pdfPath string, page, dpi int, crop bool) ([]byte, error) {
 	return pm.renderPageContext(context.Background(), fileID, pdfPath, page, dpi, crop)
 }
 
 func (pm *PdfManager) renderPageContext(ctx context.Context, fileID int, pdfPath string, page, dpi int, crop bool) ([]byte, error) {
+	pm.filesMu.RLock()
+	defer pm.filesMu.RUnlock()
 	if page < 1 {
 		page = 1
 	}
@@ -180,7 +235,7 @@ func (pm *PdfManager) renderPageContext(ctx context.Context, fileID int, pdfPath
 	}()
 
 	outPath := pm.pageCachePath(fileID, page, dpi, crop)
-	if b, err := os.ReadFile(outPath); err == nil && len(b) > 0 {
+	if b, err := os.ReadFile(outPath); err == nil && validPDFPage(b) {
 		rendered = true
 		return b, nil
 	}
@@ -274,7 +329,7 @@ func (pm *PdfManager) renderOne(parent context.Context, pdfPath string, page, dp
 		return nil, err
 	}
 
-	if b, err := os.ReadFile(outPath); err == nil && len(b) > 0 {
+	if b, err := os.ReadFile(outPath); err == nil && validPDFPage(b) {
 		return b, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
@@ -290,6 +345,9 @@ func (pm *PdfManager) renderOne(parent context.Context, pdfPath string, page, dp
 		"draw",
 		"-q",
 		"-r", strconv.Itoa(dpi),
+		// With -r, these are maximum dimensions. Limit oversized foldouts
+		// and render in bands to bound memory on older Kindles.
+		"-w", "2600", "-h", "3200", "-B", "256", "-L",
 		"-c", "gray",
 		"-o", rawTmp,
 		pdfPath,
@@ -307,6 +365,9 @@ func (pm *PdfManager) renderOne(parent context.Context, pdfPath string, page, dp
 		return nil, err
 	}
 
+	if !validPDFPage(rawBytes) {
+		return nil, fmt.Errorf("imagen incompleta para la página %d", page)
+	}
 	finalBytes := rawBytes
 	if err := parent.Err(); err != nil {
 		return nil, err
@@ -321,7 +382,8 @@ func (pm *PdfManager) renderOne(parent context.Context, pdfPath string, page, dp
 	}
 
 	tmpFinal := outPath + ".tmp"
-	if err := os.WriteFile(tmpFinal, finalBytes, 0644); err == nil {
+	defer os.Remove(tmpFinal)
+	if err := os.WriteFile(tmpFinal, finalBytes, 0600); err == nil {
 		_ = os.Rename(tmpFinal, outPath)
 	}
 	pm.pruneDir(filepath.Dir(outPath), 24)

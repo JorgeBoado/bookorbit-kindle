@@ -76,6 +76,45 @@ func (d deskCommand) route() (string, string, any) {
 	return "", "", nil
 }
 
+// A proxy error or an incomplete availability response must not be
+// interpreted as a successful request or as permission to request it twice.
+func validRequestReply(op string, out json.RawMessage) bool {
+	switch op {
+	case "available", "mine", "queue":
+		var list struct {
+			Items []struct {
+				ID                        int
+				Title                     string
+				Status                    string
+				Authors, PreferredFormats []string
+			}
+			Total *int
+		}
+		if json.Unmarshal(out, &list) != nil || list.Items == nil || list.Total == nil || *list.Total < len(list.Items) {
+			return false
+		}
+		for _, b := range list.Items {
+			if b.ID <= 0 || b.Status == "" || b.Title == "" {
+				return false
+			}
+		}
+	case "check":
+		var matches []struct {
+			AlreadySubscribed              *bool
+			OwnedBookID, ExistingRequestID *int
+		}
+		if json.Unmarshal(out, &matches) != nil || len(matches) != 1 {
+			return false
+		}
+		m := matches[0]
+		return m.AlreadySubscribed != nil || m.OwnedBookID != nil && *m.OwnedBookID > 0 || m.ExistingRequestID != nil && *m.ExistingRequestID > 0
+	case "submit":
+		var result struct{ Request struct{ ID int } }
+		return json.Unmarshal(out, &result) == nil && result.Request.ID > 0
+	}
+	return true
+}
+
 func (s *Server) handleDesk(w http.ResponseWriter, r *http.Request) {
 	var d deskCommand
 	if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 128<<10)).Decode(&d) != nil {
@@ -91,9 +130,17 @@ func (s *Server) handleDesk(w http.ResponseWriter, r *http.Request) {
 		if d.Page < 1 {
 			d.Page = 1
 		}
-		path := fmt.Sprintf("https://openlibrary.org/search.json?fields=title,author_name,isbn,first_publish_year&limit=5&page=%d&q=%s", d.Page, url.QueryEscape(q))
-		var out json.RawMessage
-		if err := s.publicJSON(r, path, &out); err != nil {
+		path := fmt.Sprintf("https://openlibrary.org/search.json?fields=title,author_name,first_publish_year&limit=5&page=%d&q=%s", d.Page, url.QueryEscape(q))
+		var out struct {
+			Docs []struct {
+				Title   string   `json:"title"`
+				Authors []string `json:"author_name"`
+				Year    int      `json:"first_publish_year"`
+			} `json:"docs"`
+			Total int `json:"numFound"`
+			Count int `json:"num_found"`
+		}
+		if err := s.publicJSON(r, path, &out); err != nil || out.Docs == nil {
 			writeErr(w, 502, "No se pudo consultar Open Library. Puedes pedirlo a mano.")
 			return
 		}
@@ -140,8 +187,9 @@ func (s *Server) handleDesk(w http.ResponseWriter, r *http.Request) {
 					writeErr(w, 409, "Se conserva la copia hasta confirmar el progreso")
 					return
 				}
-				if s.epub != nil {
-					s.epub.Evict(b.FileID)
+				if err := s.evictReaders(b.FileID, b.Format); err != nil {
+					writeErr(w, 500, "No se pudo retirar la caché de lectura")
+					return
 				}
 				if err := s.state.retireCopy(b, p); err != nil {
 					writeErr(w, 409, "No se pudo retirar la copia")
@@ -165,7 +213,8 @@ func (s *Server) handleDesk(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if d.Op == "finishedJob" {
-			var jobs, remaining []int
+			var jobs []int
+			remaining := []int{}
 			if json.Unmarshal(data["jobs"], &jobs) != nil {
 				writeErr(w, 400, "Lista inválida")
 				return
@@ -212,6 +261,14 @@ func (s *Server) handleDesk(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.Contains(err.Error(), "HTTP 400") || strings.Contains(err.Error(), "HTTP 409") {
 			msg = "El servidor rechazó los datos. Revisa la petición y actualiza la lista."
+		}
+		writeErr(w, 502, msg)
+		return
+	}
+	if !validRequestReply(d.Op, out) {
+		msg := "Respuesta incompleta. Vuelve a abrir Peticiones para comprobar su estado."
+		if d.Op == "submit" {
+			msg = "No se pudo confirmar la petición. Revisa Mis peticiones antes de repetirla."
 		}
 		writeErr(w, 502, msg)
 		return
@@ -264,10 +321,5 @@ func (s *StateStore) retireCopy(b *LocalBook, p *LocalProgress) error {
 	if live == nil || cur == nil || live.LastOpenedAt != b.LastOpenedAt || live.DownloadedAt != b.DownloadedAt || !safeToRetire(live, cur, p.Revision, b.FilePath) {
 		return os.ErrInvalid
 	}
-	if err := os.Remove(live.FilePath); err != nil {
-		return err
-	}
-	delete(s.state.Books, key)
-	_ = os.RemoveAll(filepath.Join(s.cacheDir, "pdf", key))
-	return s.saveLocked()
+	return s.deleteLocalBookLocked(b.FileID)
 }

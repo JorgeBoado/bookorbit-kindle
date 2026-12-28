@@ -36,48 +36,7 @@ if [ ! -f "$DIST_DIR/BookOrbit.sh" ] || [ ! -f "$DIST_DIR/bookorbit/bin/bookorbi
 fi
 
 echo "==> Installing BookOrbit for Kindle to $KINDLE_MOUNT ..."
-mkdir -p "$KINDLE_MOUNT/bookorbit/bin" "$KINDLE_MOUNT/bookorbit/ui" "$KINDLE_MOUNT/bookorbit/books" "$KINDLE_MOUNT/bookorbit/covers"
-
-cp -f "$DIST_DIR/bookorbit/bin/bookorbitd" "$KINDLE_MOUNT/bookorbit/bin/bookorbitd"
-if [ -f "$DIST_DIR/bookorbit/bin/fbink" ]; then
-  cp -f "$DIST_DIR/bookorbit/bin/fbink" "$KINDLE_MOUNT/bookorbit/bin/fbink"
-fi
-
-if [ ! -f "$KINDLE_MOUNT/bookorbit/bin/mupdf/mutool" ] || [ ! -f "$KINDLE_MOUNT/bookorbit/bin/mupdf/ld-musl-armhf.so.1" ]; then
-  rm -rf "$KINDLE_MOUNT/bookorbit/bin/mupdf"
-  cp -r "$DIST_DIR/bookorbit/bin/mupdf" "$KINDLE_MOUNT/bookorbit/bin/mupdf"
-fi
-
-rm -rf "$KINDLE_MOUNT/bookorbit/ui"
-cp -r "$DIST_DIR/bookorbit/ui" "$KINDLE_MOUNT/bookorbit/ui"
-
-cp -f "$DIST_DIR/BookOrbit.sh" "$KINDLE_MOUNT/documents/BookOrbit.sh"
-
-# Create default config.json only if it doesn't already exist (preserves user credentials!)
-if [ ! -f "$KINDLE_MOUNT/bookorbit/config.json" ]; then
-  cat > "$KINDLE_MOUNT/bookorbit/config.json" <<'JSON'
-{
-  "serverUrl": "",
-  "authMode": "password",
-  "apiKey": "",
-  "username": "",
-  "accessToken": "",
-  "refreshToken": "",
-  "deviceLabel": "Kindle",
-  "reader": {
-    "fontFamily": "serif",
-    "fontSize": 40,
-    "lineHeight": 1.58,
-    "marginX": 56,
-    "marginY": 40,
-    "pdfCrop": true,
-    "pdfDpi": 170,
-    "pdfZoom": 100,
-    "viewMode": "grid"
-  }
-}
-JSON
-fi
+python3 "$ROOT_DIR/kindle/install.py" "$DIST_DIR" "$KINDLE_MOUNT"
 
 sync
 echo "==> Installation complete!"

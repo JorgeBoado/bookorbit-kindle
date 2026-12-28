@@ -80,21 +80,7 @@ if [ ! -f "$DIST_DIR/bookorbit/bin/fbink" ] || [ "$(cat "$DIST_DIR/bookorbit/bin
 fi
 
 echo "==> 3. Copying UI files..."
-rm -rf "$DIST_DIR/bookorbit/ui"
-cp -r "$ROOT_DIR/ui" "$DIST_DIR/bookorbit/ui"
-python3 - "$ROOT_DIR/ui" <<'PY_UI_VERSION' > "$DIST_DIR/bookorbit/ui/.version"
-import hashlib
-from pathlib import Path
-import sys
-
-root = Path(sys.argv[1])
-digest = hashlib.sha256()
-for file in sorted(p for p in root.rglob("*") if p.is_file()):
-    digest.update(file.relative_to(root).as_posix().encode("utf-8"))
-    digest.update(b"\0")
-    digest.update(hashlib.sha256(file.read_bytes()).digest())
-print(digest.hexdigest())
-PY_UI_VERSION
+python3 "$ROOT_DIR/kindle/package_update.py" --prepare-ui
 
 echo "==> 4. Generating Kindle scriptlet BookOrbit.sh..."
 python3 "$ROOT_DIR/kindle/make_scriptlet.py" "$DIST_DIR/BookOrbit.sh"

@@ -37,6 +37,9 @@ func TestRequests(t *testing.T) {
 	if !strings.Contains(post(prefix+`"op":"finishedJob","id":4}`, 200), `"jobs":[6]`) {
 		t.Fatal("wrong job removed")
 	}
+	if !strings.Contains(post(prefix+`"op":"finishedJob","id":6}`, 200), `"jobs":[]`) {
+		t.Fatal("last finished job must return an empty list")
+	}
 	for _, op := range []string{"cancel", "approve", "reject"} {
 		m, path, _ := (deskCommand{Op: op, ID: 8}).route()
 		if m != "POST" || !strings.HasSuffix(path, "/8/"+op) || strings.Contains(path, "admin") != (op != "cancel") {
@@ -95,5 +98,40 @@ func TestFinishedBooksAndCleanup(t *testing.T) {
 	}
 	if _, ok := s.state.GetScopedProgress(scope, 17); !ok {
 		t.Fatal("lost progress")
+	}
+}
+
+func TestIncompleteRequestsAndAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		op, raw string
+		want    bool
+	}{
+		{"mine", `{"items":[{"id":7,"title":"Book","authors":["Ana"],"status":"approved"}],"total":1}`, true},
+		{"mine", `{"items":[],"total":0}`, true},
+		{"queue", `{"items":null,"total":4}`, false},
+		{"available", `{"items":[null],"total":1}`, false},
+		{"mine", `{"items":[{"id":7,"title":"A","authors":"Ana","status":"pending"}],"total":1}`, false},
+		{"check", `[{}]`, false}, {"check", `[null]`, false}, {"check", `[{"alreadySubscribed":false}]`, true},
+		{"submit", "", false}, {"submit", `{"request":{"id":17},"subscribed":true}`, true},
+		{"approve", "", true},
+	} {
+		if validRequestReply(tc.op, json.RawMessage(tc.raw)) != tc.want {
+			t.Errorf("%s unexpectedly returned %v for %s", tc.op, !tc.want, tc.raw)
+		}
+	}
+	s := fakeSyncServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	input := `{"scope":"` + s.cfg.Get().progressScope() + `","op":"submit","work":{"title":"A"}}`
+	w := requestJSON(s.handleDesk, "POST", "/api/desk", input)
+	if w.Code != 502 || !strings.Contains(w.Body.String(), "Mis peticiones") {
+		t.Fatalf("unconfirmed submission: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestWrongMatchedBookRejected(t *testing.T) {
+	s := fakeSyncServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"id":12,"title":"Other edition","files":[{"id":82,"format":"epub"}]}`))
+	})
+	if _, err := s.client.GetBookDetail(11); err == nil {
+		t.Fatal("mismatched detail accepted")
 	}
 }

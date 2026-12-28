@@ -39,6 +39,7 @@ type Config struct {
 	RefreshToken    string      `json:"refreshToken"`
 	DeviceLabel     string      `json:"deviceLabel"`
 	LockscreenCover bool        `json:"lockscreenCover"`
+	LockscreenScope string      `json:"lockscreenScope,omitempty"`
 	LockscreenBook  string      `json:"lockscreenBook,omitempty"`
 	Reader          ReaderPrefs `json:"reader"`
 }
@@ -63,9 +64,10 @@ func defaultConfig() Config {
 }
 
 type ConfigStore struct {
-	mu   sync.RWMutex
-	path string
-	cfg  Config
+	loadErr error
+	mu      sync.RWMutex
+	path    string
+	cfg     Config
 }
 
 func NewConfigStore(dataDir string) *ConfigStore {
@@ -79,33 +81,33 @@ func NewConfigStore(dataDir string) *ConfigStore {
 
 func (cs *ConfigStore) load() {
 	b, err := os.ReadFile(cs.path)
-	if err != nil {
-		_ = cs.Save(cs.cfg)
+	if os.IsNotExist(err) {
+		cs.loadErr = cs.Save(cs.cfg)
 		return
 	}
 	c := defaultConfig()
-	if err := json.Unmarshal(b, &c); err == nil {
-		c.ServerURL = normalizeServerURL(c.ServerURL)
-		if c.Reader.FontSize < 24 || c.Reader.FontSize > 76 {
-			c.Reader.FontSize = 40
-		}
-		if c.Reader.LineHeight < 1.0 || c.Reader.LineHeight > 2.5 {
-			c.Reader.LineHeight = 1.6
-		}
-		if c.Reader.PdfDpi < 96 || c.Reader.PdfDpi > 300 {
-			c.Reader.PdfDpi = 170
-		}
-		if c.Reader.PdfZoom < 80 || c.Reader.PdfZoom > 250 {
-			c.Reader.PdfZoom = 100
-		}
-		if c.Reader.ViewMode != "list" {
-			c.Reader.ViewMode = "grid"
-		}
-		if c.DeviceLabel == "" {
-			c.DeviceLabel = "Kindle"
-		}
-		cs.cfg = c
+	if err != nil || strings.TrimSpace(string(b)) == "null" || json.Unmarshal(b, &c) != nil {
+		cs.loadErr = fmt.Errorf("no se pudo leer config.json, se conserva el original")
+		return
 	}
+	c.ServerURL = normalizeServerURL(c.ServerURL)
+	if c.Reader.FontSize < 24 || c.Reader.FontSize > 76 {
+		c.Reader.FontSize = 40
+	}
+	if c.Reader.LineHeight < 1.0 || c.Reader.LineHeight > 2.5 {
+		c.Reader.LineHeight = 1.6
+	}
+	if c.Reader.PdfDpi < 96 || c.Reader.PdfDpi > 300 {
+		c.Reader.PdfDpi = 170
+	}
+	if c.Reader.PdfZoom < 80 || c.Reader.PdfZoom > 250 {
+		c.Reader.PdfZoom = 100
+	}
+	c.Reader = c.Reader.normalized()
+	if c.DeviceLabel == "" {
+		c.DeviceLabel = "Kindle"
+	}
+	cs.cfg = c
 }
 
 func (cs *ConfigStore) Get() Config {
@@ -117,6 +119,9 @@ func (cs *ConfigStore) Get() Config {
 func (cs *ConfigStore) Save(c Config) error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	if cs.loadErr != nil {
+		return cs.loadErr
+	}
 	c.ServerURL = normalizeServerURL(c.ServerURL)
 	if c.DeviceLabel == "" {
 		c.DeviceLabel = "Kindle"
@@ -132,6 +137,9 @@ func (cs *ConfigStore) Save(c Config) error {
 func (cs *ConfigStore) Mutate(edit func(*Config) bool) (bool, error) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	if cs.loadErr != nil {
+		return false, cs.loadErr
+	}
 	next := cs.cfg
 	if !edit(&next) {
 		return false, nil
@@ -175,6 +183,8 @@ func (c *Config) clearAuth() {
 	c.AccessToken = ""
 	c.RefreshToken = ""
 	c.Username = ""
+	c.LockscreenScope = ""
+	c.LockscreenBook = ""
 	c.verifyProgressOwner(0)
 }
 
@@ -183,35 +193,39 @@ func (c Config) sameAuthSession(other Config) bool {
 		c.APIKey == other.APIKey && c.Username == other.Username
 }
 
-func (cs *ConfigStore) UpdateReader(r ReaderPrefs) error {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-	if r.FontSize < 24 {
-		r.FontSize = 24
+func (r ReaderPrefs) normalized() ReaderPrefs {
+	r.FontSize = min(76, max(24, r.FontSize))
+	r.LineHeight = min(2.4, max(1.1, r.LineHeight))
+	r.PdfDpi = min(260, max(100, r.PdfDpi))
+	r.PdfZoom = min(250, max(80, r.PdfZoom))
+	if r.ViewMode != "list" {
+		r.ViewMode = "grid"
 	}
-	if r.FontSize > 76 {
-		r.FontSize = 76
+	if r.MarginX < 0 || r.MarginX > 160 {
+		r.MarginX = defaultConfig().Reader.MarginX
 	}
-	if r.LineHeight < 1.1 {
-		r.LineHeight = 1.1
+	if r.MarginY < 0 || r.MarginY > 160 {
+		r.MarginY = defaultConfig().Reader.MarginY
 	}
-	if r.LineHeight > 2.4 {
-		r.LineHeight = 2.4
+	return r
+}
+
+var errReaderPrefs = fmt.Errorf("ajustes de lectura inválidos")
+
+// Merge only the changed fields under the config lock. A view switch should
+// not write back an old copy of the active reader's typography or PDF options.
+func (cs *ConfigStore) UpdateReader(patch json.RawMessage) error {
+	updated, err := cs.Mutate(func(cfg *Config) bool {
+		if len(patch) == 0 || patch[0] != '{' || json.Unmarshal(patch, &cfg.Reader) != nil {
+			return false
+		}
+		cfg.Reader = cfg.Reader.normalized()
+		return true
+	})
+	if err == nil && !updated {
+		return errReaderPrefs
 	}
-	if r.PdfDpi < 100 {
-		r.PdfDpi = 100
-	}
-	if r.PdfDpi > 260 {
-		r.PdfDpi = 260
-	}
-	if r.PdfZoom < 80 {
-		r.PdfZoom = 80
-	}
-	if r.PdfZoom > 250 {
-		r.PdfZoom = 250
-	}
-	cs.cfg.Reader = r
-	return atomicWriteJSON(cs.path, cs.cfg)
+	return err
 }
 
 func normalizeServerURL(u string) string {
@@ -224,16 +238,32 @@ func normalizeServerURL(u string) string {
 }
 
 func atomicWriteJSON(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
+	return atomicWriteFile(path, b)
+}
+
+func atomicWriteFile(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	return os.Rename(tmp, path)
 }
