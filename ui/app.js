@@ -1007,14 +1007,14 @@
         "</div>";
 
       if(connected){
-        function section(name){
+        var section = function (name) {
           $("settings-menu").className=name?"paper hidden":"paper";
           $("settings-back").className=name?"paper":"paper hidden";
           ["system","cover","server"].forEach(function(k){
             $(k+"-card").className=k===name?"settings-card":"settings-card hidden";
           });
           content.scrollTop=0;
-        }
+        };
         $("open-reading").onclick=activity;
         $("open-system").onclick=function(){section("system");};
         $("open-server").onclick=function(){section("server");};
