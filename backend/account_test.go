@@ -283,3 +283,88 @@ func TestFlushReportsPartialSuccessAndMissingSession(t *testing.T) {
 		t.Fatal("logout dropped unsent page")
 	}
 }
+
+func TestUSBAccountAndReadStatus(t *testing.T) {
+	var updates atomic.Int32
+	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "bok_usb" {
+			t.Errorf("wrong account")
+			w.WriteHeader(401)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/auth/me":
+			fmt.Fprint(w, `{"id":7,"username":"reader"}`)
+		case "/api/v1/books/8/status":
+			updates.Add(1)
+			var body struct{ Status string }
+			if r.Method != "PATCH" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Status != "read" {
+				t.Error("wrong change of status")
+			}
+			w.WriteHeader(204)
+		case "/api/v1/books/8":
+			w.WriteHeader(503)
+		default:
+			t.Error(r.URL.Path)
+			w.WriteHeader(404)
+		}
+	})
+	c := s.cfg.Get()
+	c.clearAuth()
+	c.AuthMode, c.APIKey = "apikey", "bok_usb"
+	if err := s.cfg.Save(c); err != nil {
+		t.Fatal(err)
+	}
+	if c.progressScope() != "" {
+		t.Fatal("unverified USB session")
+	}
+	w := requestJSON(s.handleDesk, "POST", "/api/desk", `{"op":"desk"}`)
+	scope := NewConfigStore(s.state.dataDir).Get().progressScope()
+	if w.Code != 200 || scope == "" || !strings.Contains(w.Body.String(), scope) {
+		t.Fatal("USB credentials did not become associated with the verified reader")
+	}
+	setStatus := func(sc, status string) int {
+		w := httptest.NewRecorder()
+		body, _ := json.Marshal(map[string]string{"scope": sc, "status": status})
+		s.handleSetBookStatus(w, httptest.NewRequest("POST", "/api/book/8/status", strings.NewReader(string(body))), 8)
+		return w.Code
+	}
+	if setStatus("previous", "read") != 409 || setStatus(scope, "unknown") != 400 || setStatus(scope, "read") != 200 || updates.Load() != 1 {
+		t.Fatal("read status or account guard failed")
+	}
+	copy := &LocalBook{BookID: 8, FileID: 12, Title: "Offline", ProgressScope: scope, FilePath: writeTestEPUB(t, exampleRefs), Format: "epub"}
+	if err := s.state.PutLocalBook(copy); err != nil {
+		t.Fatal(err)
+	}
+	w = httptest.NewRecorder()
+	s.handleBookDetail(w, httptest.NewRequest("GET", "/api/book/8", nil), 8)
+	if !strings.Contains(w.Body.String(), "Offline") || !strings.Contains(w.Body.String(), `"online":false`) {
+		t.Fatal(w.Body.String())
+	}
+	w = requestJSON(s.handleDownloads, "GET", "/api/downloads", "")
+	if !strings.Contains(w.Body.String(), "Offline") || !strings.Contains(w.Body.String(), `"localOnly":true`) {
+		t.Fatal("a different account's download did not remain local")
+	}
+	s.epub = NewEpubManager()
+	defer s.epub.Evict(12)
+	w = requestJSON(s.handleTools, "GET", "/api/tools?op=find&file=12&q=texto", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"total":3`) {
+		t.Fatal(w.Body.String())
+	}
+}
+
+func TestRemotePDFPercentageAfterRemoval(t *testing.T) {
+	s := &Server{state: NewStateStore(t.TempDir(), t.TempDir())}
+	p := &LocalProgress{FileID: 8, BookID: 2, Format: "pdf", ProgressScope: "a", TotalPages: 320, Page: 2, Dirty: true}
+	if err := s.state.SaveProgress(p); err != nil {
+		t.Fatal(err)
+	}
+	conflict := ReadingProgressWriteResult{FileID: 8, Status: "superseded", Progress: ReadingProgressEntry{FileID: 8, Percentage: 75}}
+	if ok, err := s.applyProgressResult(p, conflict); !ok || err != nil {
+		t.Fatal(err)
+	}
+	restored, ok := s.state.GetScopedProgress("a", 8)
+	if !ok || restored.Page != 240 || restored.Dirty {
+		t.Fatalf("restored position %+v", restored)
+	}
+}

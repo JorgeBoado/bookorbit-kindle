@@ -5,8 +5,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -90,5 +93,44 @@ func TestUpdate(t *testing.T) {
 			t.Fatal(err)
 		}
 		check("bookorbit/state.json", "original")
+	}
+}
+
+type releaseTransport func(*http.Request) (*http.Response, error)
+
+func (fn releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestUpdateCheckAndConfirmation(t *testing.T) {
+	s := &Server{client: NewBookOrbitClient(NewConfigStore(t.TempDir())), state: NewStateStore(t.TempDir(), t.TempDir())}
+	sum := "sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		method, tag, digest string
+		want                int
+		available           bool
+	}{
+		{"GET", kindleVersion, "", 200, false},
+		{"GET", "v88.0.0-rc", "", 502, false},
+		{"GET", "v88.0.0", "", 409, false},
+		{"GET", "v88.0.0", sum, 200, true},
+		{"POST", "v88.0.0", sum, 409, false},
+	} {
+		calls := 0
+		s.client.http.Transport = releaseTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if r.URL.String() != releaseURL || r.Header.Get("Authorization") != "" || r.Header.Get("X-Api-Key") != "" {
+				t.Fatal("unexpected external request")
+			}
+			data := fmt.Sprintf(`{"tag_name":%q,"assets":[{"name":"bookorbit-kindle-%s-update-armhf.zip","size":3456,"digest":%q}]}`, tc.tag, tc.tag, tc.digest)
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(data)), Header: make(http.Header)}, nil
+		})
+		w := requestJSON(s.handleUpdate, tc.method, "/api/update?version="+tc.tag, "")
+		if w.Code != tc.want || calls != 1 || strings.Contains(w.Body.String(), `"available":true`) != tc.available {
+			t.Errorf("%s %s => %d %s", tc.method, tc.tag, w.Code, w.Body.String())
+		}
+	}
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	if w := requestJSON(s.handleUpdate, "GET", "/api/update", ""); w.Code != 409 {
+		t.Fatalf("concurrent update returned %d", w.Code)
 	}
 }
