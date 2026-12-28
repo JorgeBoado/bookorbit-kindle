@@ -39,6 +39,7 @@ type Config struct {
 	RefreshToken    string      `json:"refreshToken"`
 	DeviceLabel     string      `json:"deviceLabel"`
 	LockscreenCover bool        `json:"lockscreenCover"`
+	LockscreenScope string      `json:"lockscreenScope,omitempty"`
 	LockscreenBook  string      `json:"lockscreenBook,omitempty"`
 	Reader          ReaderPrefs `json:"reader"`
 }
@@ -184,6 +185,8 @@ func (c *Config) clearAuth() {
 	c.AccessToken = ""
 	c.RefreshToken = ""
 	c.Username = ""
+	c.LockscreenScope = ""
+	c.LockscreenBook = ""
 	c.verifyProgressOwner(0)
 }
 
@@ -231,11 +234,15 @@ func normalizeServerURL(u string) string {
 }
 
 func atomicWriteJSON(path string, v any) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
+		return err
+	}
+	return atomicWriteFile(path, b)
+}
+
+func atomicWriteFile(path string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
 	tmp := path + ".tmp"

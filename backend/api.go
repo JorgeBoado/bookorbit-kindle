@@ -280,6 +280,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if s.lockscreen != nil {
+		s.lockscreen.StartIfEnabled()
+	}
 	if me != nil {
 		go s.flushDirtyProgress()
 		writeJSON(w, 200, map[string]any{"ok": true, "user": me})
@@ -338,6 +341,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeAccountError(w, err)
 		return
 	}
+	if s.lockscreen != nil {
+		s.lockscreen.StartIfEnabled()
+	}
 	// Kick off pending sync flush in background.
 	go s.flushDirtyProgress()
 	writeJSON(w, 200, map[string]any{"ok": true, "user": me})
@@ -353,6 +359,9 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if _, err := s.cfg.Mutate(func(cfg *Config) bool { cfg.clearAuth(); return true }); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if s.lockscreen != nil {
+		s.lockscreen.StartIfEnabled()
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -1078,10 +1087,8 @@ func (s *Server) handleSyncBook(w http.ResponseWriter, r *http.Request, fileID i
 		writeJSON(w, 200, map[string]any{"online": false, "localOnly": true, "progress": local})
 		return
 	}
-	if cfg.LockscreenCover && lb.HasCover {
-		go func(bid int, title string) {
-			_ = s.lockscreen.FetchAndSaveCover(bid, title)
-		}(lb.BookID, lb.Title)
+	if s.lockscreen != nil && cfg.LockscreenCover && lb.HasCover {
+		_ = s.lockscreen.requestCover(cfg, lb.BookID, lb.Title, true)
 	}
 
 	remote, err := s.client.GetReadingProgress(fileID)
@@ -1612,30 +1619,31 @@ func (s *Server) handleLockscreen(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Enabled *bool  `json:"enabled"`
 		BookID  int    `json:"bookId"`
+		Scope   string `json:"scope"`
 		Title   string `json:"title"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "JSON inválido")
 		return
 	}
-	if req.Enabled != nil {
-		_, _ = s.cfg.Mutate(func(cfg *Config) bool { cfg.LockscreenCover = *req.Enabled; return true })
-		if *req.Enabled {
-			_ = s.lockscreen.Enable()
-		} else {
-			s.lockscreen.Disable()
-		}
-	}
 	if req.BookID > 0 {
-		if err := s.lockscreen.FetchAndSaveCover(req.BookID, req.Title); err != nil {
+		cfg := s.cfg.Get()
+		if req.Scope != "" && cfg.progressScope() != req.Scope {
+			writeErr(w, 409, "Cambió la cuenta")
+			return
+		}
+		if err := s.lockscreen.requestCover(cfg, req.BookID, req.Title, false); err != nil {
 			writeErr(w, 502, err.Error())
 			return
 		}
-		// Automatically enable lockscreen mode if user explicitly picked a cover
-		if !s.cfg.Get().LockscreenCover {
-			_, _ = s.cfg.Mutate(func(cfg *Config) bool { cfg.LockscreenCover = true; return true })
-			_ = s.lockscreen.Enable()
+	} else if req.Enabled != nil {
+		if err := s.lockscreen.SetEnabled(*req.Enabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
+	} else {
+		writeErr(w, 400, "Elige un libro o cambia la opción de portada")
+		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "lockscreen": s.lockscreen.Status()})
 }

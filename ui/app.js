@@ -997,6 +997,16 @@
     setOfflineIndicator(true);
   }
 
+  function lockscreenLabel(status) {
+    status = status || {};
+    if (status.error) return status.error;
+    if (status.supported === false) return "Pantalla de bloqueo no disponible en este dispositivo";
+    if (!status.enabled) return "Desactivada. El Kindle usa su salvapantallas normal.";
+    if (!status.hasCover) return "En espera. Abre un libro con portada y conexión Wi-Fi.";
+    if (!status.active) return "Portada inactiva. Prueba a desactivar y volver a activar la opción.";
+    return "Portada activa" + (status.currentBook ? " · " + status.currentBook : "");
+  }
+
   function renderSettingsView() {
     var request = ++settingsRequest;
     sheetID++; pageTurn=null;
@@ -1029,7 +1039,7 @@
           row("open-reading","Mi lectura y avisos","Actividad, objetivos y automatizaciones")+
           row("open-system","Sistema y actualizaciones","BookOrbit "+(cfg.version||"")+" · Sincronizar y actualizar")+
           row("open-server","Cuenta y conexión",cfg.username||cfg.serverUrl)+
-          row("open-cover","Pantalla de bloqueo",cfg.lockscreen&&cfg.lockscreen.enabled?"Portada activada":"Portada desactivada")+
+          row("open-cover","Pantalla de bloqueo",lockscreenLabel(cfg.lockscreen))+
           '<p id="reading-stats"></p></div><div id="settings-back" class="paper hidden">'+key("return-settings","Todos los ajustes")+'</div>':"") +
         '<div id="server-card" class="settings-card'+(connected?' hidden':'')+'">' +
         "<h2>Servidor BookOrbit</h2>" +
@@ -1055,9 +1065,7 @@
         '<div id="cover-card" class="settings-card'+(connected?' hidden':'')+'">' +
         "<h2>Portada en pantalla de bloqueo</h2>" +
         '<div class="status-line" id="lock-status">' +
-          ((cfg.lockscreen && cfg.lockscreen.enabled)
-            ? ("✓ Activada" + (cfg.lockscreen.currentBook ? " · Portada actual: " + esc(cfg.lockscreen.currentBook) : " · Se actualizará al abrir un libro"))
-            : "Desactivada (el Kindle usa su salvapantallas normal)") +
+          esc(lockscreenLabel(cfg.lockscreen)) +
         "</div>" +
         '<div class="btn-row">' +
         '<button id="btn-cfg-lock-toggle" class="btn ' + ((cfg.lockscreen && cfg.lockscreen.enabled) ? "btn-primary" : "btn-outline") + ' btn-sm">' +
@@ -1176,25 +1184,25 @@
         });
       };
 
+      $("btn-cfg-lock-toggle").disabled = !!(cfg.lockscreen && cfg.lockscreen.supported === false && !cfg.lockscreen.enabled);
       $("btn-cfg-lock-toggle").onclick = function () {
         var next = !(cfg.lockscreen && cfg.lockscreen.enabled);
         var button = this;
         button.disabled = true;
-        apiReq("POST", "/api/lockscreen", { enabled: next }, function (lerr) {
+        apiReq("POST", "/api/lockscreen", { enabled: next }, function (lerr, result) {
           if (request !== settingsRequest || appState.tab !== "settings") return;
           button.disabled = false;
           if (lerr) {
             showToast("Error: " + lerr);
             return;
           }
-          showToast(next ? "Portada de bloqueo activada ✓" : "Portada de bloqueo desactivada");
-          cfg.lockscreen = cfg.lockscreen || {};
-          cfg.lockscreen.enabled = next;
-          button.className = "btn btn-sm " + (next ? "btn-primary" : "btn-outline");
-          button.textContent = next ? "Desactivar portada de bloqueo" : "Activar portada de bloqueo";
-          $("lock-status").textContent = next ? "✓ Activada" + (cfg.lockscreen.currentBook ?
-            " · Portada actual: " + cfg.lockscreen.currentBook : " · Se actualizará al abrir un libro") :
-            "Desactivada (el Kindle usa su salvapantallas normal)";
+          cfg.lockscreen = result.lockscreen || {};
+          var enabled = cfg.lockscreen.enabled;
+          button.disabled = cfg.lockscreen.supported === false && !enabled;
+          button.className = "btn btn-sm " + (enabled ? "btn-primary" : "btn-outline");
+          button.textContent = enabled ? "Desactivar portada de bloqueo" : "Activar portada de bloqueo";
+          $("lock-status").textContent = lockscreenLabel(cfg.lockscreen);
+          showToast($("lock-status").textContent);
         });
       };
       $("btn-cfg-sync").onclick = function () { flushPendingSync(true); };
@@ -1262,7 +1270,7 @@
       lockBtn.onclick = function () {
         lockBtn.disabled = true;
         lockBtn.textContent = "Guardando...";
-        apiReq("POST", "/api/lockscreen", { bookId: appState.detailBook.id, title: appState.detailBook.title || "" }, function (err) {
+        apiReq("POST", "/api/lockscreen", { scope: book.scope || "", bookId: book.id, title: appState.detailBook.title || "" }, function (err) {
           if (serial !== detailSerial) return;
           lockBtn.disabled = false;
           if (err) {

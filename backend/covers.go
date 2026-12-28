@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/color"
+	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
 	"os"
@@ -15,10 +17,28 @@ var coverPrefetchSem = make(chan struct{}, 3)
 var coverInFlightMu sync.Mutex
 var coverInFlight = map[string]bool{}
 
-// OptimizeCoverForEInk converts a cover image into a crisp, tiny grayscale JPEG (max 180px wide, Q72)
-// (~6-10 KB) for near-instant decoding and zero stutter on Kindle e-ink displays.
-func OptimizeCoverForEInk(raw []byte) []byte {
+// Bound decoded memory on old Kindles, especially during parallel prefetch.
+func decodeCover(raw []byte) (image.Image, error) {
+	config, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	if config.Width <= 0 || config.Height <= 0 || config.Width > 12000000/config.Height {
+		return nil, errors.New("portada demasiado grande para el Kindle")
+	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
+	return img, err
+}
+
+// RGBA values are premultiplied. Composite transparent pixels over paper white.
+func paperGray(c color.Color) color.Gray {
+	r, g, b, a := c.RGBA()
+	return color.Gray{Y: uint8(((299*r+587*g+114*b)/1000 + 0xffff - a) >> 8)}
+}
+
+// OptimizeCoverForEInk converts compatible covers to small grayscale JPEGs.
+func OptimizeCoverForEInk(raw []byte) []byte {
+	img, err := decodeCover(raw)
 	if err != nil {
 		return raw
 	}
@@ -43,9 +63,7 @@ func OptimizeCoverForEInk(raw []byte) []byte {
 		sy := b.Min.Y + y*srcH/dstH
 		for x := 0; x < dstW; x++ {
 			sx := b.Min.X + x*srcW/dstW
-			r, g, bl, _ := img.At(sx, sy).RGBA()
-			lum := uint8((299*(r>>8) + 587*(g>>8) + 114*(bl>>8)) / 1000)
-			dst.SetGray(x, y, color.Gray{Y: lum})
+			dst.SetGray(x, y, paperGray(img.At(sx, sy)))
 		}
 	}
 

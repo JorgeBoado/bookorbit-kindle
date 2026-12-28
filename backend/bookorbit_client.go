@@ -667,8 +667,7 @@ func (c *BookOrbitClient) FetchCoverBytes(cfg Config, bookID int) ([]byte, strin
 	return b, ct, err
 }
 
-func (c *BookOrbitClient) FetchFullCoverBytes(bookID int) ([]byte, error) {
-	cfg := c.cfgStore.Get()
+func (c *BookOrbitClient) FetchFullCoverBytes(cfg Config, bookID int) ([]byte, error) {
 	if cfg.ServerURL == "" {
 		return nil, errors.New("serverUrl no configurado")
 	}
