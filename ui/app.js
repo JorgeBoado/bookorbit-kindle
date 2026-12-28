@@ -984,7 +984,10 @@
     clearTimeout(retryTimer);
     retryCount = 0;
     desk = null;
-    if (batch) batch.active = false;
+    batch = null;
+    checkingJobs = false;
+    detailSerial++;
+    clearTimeout(appState.dlTimer);
     appState.config = null;
     appState.libraries = [];
     appState.heroList = [];
@@ -1614,35 +1617,58 @@
     $(mode + "-night").textContent = prefs.night ? "Día" : "Noche";
   }
 
-  function runBatch(books,complete,scope) {
-    if (batch) return;
-    var queue = books.filter(function (b) { return b.fileId && !b.downloaded && b.supported; });
-    if (!queue.length) { showToast("Esta página ya está descargada"); return; }
+  function runBatch(books, complete, scope) {
+    if (batch) {
+      if (complete) complete(false);
+      return;
+    }
+    var queue = books.filter(function (b) { return b && b.fileId > 0 && !b.downloaded && b.supported; });
+    if (!queue.length) {
+      var allLocal = books.length > 0 && books.every(function (b) { return b && b.downloaded; });
+      if (complete) complete(allLocal);
+      else showToast(allLocal ? "Esta página ya está descargada" : "No hay archivos compatibles para descargar");
+      return;
+    }
     var done = 0, failed = 0;
-    batch = { active: true };
+    var current = {};
+    batch = current;
     function next() {
-      if (!batch.active) { batch = null; if(complete)complete(false); return; }
+      if (batch !== current) return;
       if (!queue.length) {
         batch = null;
-        if(complete)complete(!failed);
+        if (complete) complete(!failed);
         showToast(done + (done === 1 ? " descargado" : " descargados") + (failed ? " · " + failed + (failed === 1 ? " error" : " errores") : ""));
         if (appState.tab === "library" && !appState.readerMode) fetchLibraryPage();
         return;
       }
       var b = queue.shift();
-      var attempts = 0;
-      function finish(ok) { if (ok) { b.downloaded = true; done++; } else failed++; next(); }
+      var attempts = 0, errors = 0;
+      function finish(ok) {
+        if (ok) { b.downloaded = true; done++; } else failed++;
+        next();
+      }
       function poll() {
+        if (batch !== current) return;
         apiReq("GET", "/api/download/" + b.fileId + "/status", null, function (err, st) {
-          if (err || !st || st.error || (!st.done && !st.active) || ++attempts > 630) finish(false);
-          else if (st.done) finish(true);
-          else setTimeout(poll, 1000);
+          if (batch !== current) return;
+          if (err || !st) {
+            if (++errors >= 3) return finish(false);
+          } else {
+            errors = 0;
+            if (st.error) return finish(false);
+            if (st.done) return finish(true);
+            if (!st.active) return finish(false);
+          }
+          if (++attempts > 630) return finish(false);
+          setTimeout(poll, 1000);
         });
       }
       showToast("Descargando " + b.title);
-      var payload=downloadPayload(b); if(scope)payload.scope=scope;
+      var payload = downloadPayload(b);
+      if (scope) payload.scope = scope;
       apiReq("POST", "/api/download", payload, function (err, result) {
-        if (err) finish(false);
+        if (batch !== current) return;
+        if (err || !result) finish(false);
         else if (result.alreadyDownloaded) finish(true);
         else poll();
       });
@@ -2971,33 +2997,47 @@
     if(on)jobs.push(id);
     saveDesk("jobs",jobs,function(){next();if(on)checkJobs();});
   }
-  var checkingJobs=false;
-  function checkJobs(){
-    if(checkingJobs||batch)return;
-    checkingJobs=true;
-    function end(){checkingJobs=false;}
-    command("desk",{},function(err,state){
-      if(err||!state.data.jobs||!state.data.jobs.length)return end();
-      function scan(p){
-        command("mine",{scope:state.scope,page:p,limit:100},function(error,list){
-          if(error)return end();
-          var ready=list.items.filter(function(b){return state.data.jobs.indexOf(b.id)>=0&&b.status==="available"&&b.matchedBookId;});
-          if(!ready.length){if(p*100<list.total)scan(p+1);else end();return;}
-          function take(){
-            if(batch)return end();
-            if(!ready.length){if(p*100<list.total)scan(p+1);else end();return;}
-            var b=ready.shift();
-            apiReq("GET","/api/book/"+b.matchedBookId,null,function(e,res){
-              if(e||!res.online||!res.book.supported)return take();
-              function done(ok){
-                if(!ok)return take();
-                command("finishedJob",{id:b.id,scope:state.scope},function(fail,newState){
-                  if(!fail&&desk&&desk.scope===state.scope)desk.data.jobs=newState.data.jobs;
+  var checkingJobs = false;
+  function checkJobs() {
+    if (checkingJobs || batch) return;
+    checkingJobs = true;
+    var account = accountSerial;
+    function end() { if (account === accountSerial) checkingJobs = false; }
+    command("desk", {}, function (err, state) {
+      if (account !== accountSerial) return;
+      if (err || !state || !state.data || !Array.isArray(state.data.jobs) || !state.data.jobs.length) return end();
+      function scan(p) {
+        command("mine", {scope:state.scope, page:p, limit:100}, function (error, list) {
+          if (account !== accountSerial) return;
+          if (error || !list || !Array.isArray(list.items) || !list.items.length) return end();
+          var ready = list.items.filter(function (b) {
+            return b && state.data.jobs.indexOf(b.id) >= 0 && b.status === "available" && b.matchedBookId;
+          });
+          function take() {
+            if (account !== accountSerial) return;
+            if (batch) return end();
+            if (!ready.length) {
+              if (p * 100 < list.total) scan(p + 1);
+              else end();
+              return;
+            }
+            var b = ready.shift();
+            apiReq("GET", "/api/book/" + b.matchedBookId, null, function (e, res) {
+              if (account !== accountSerial) return;
+              if (e || !res || !res.online || !res.book || !res.book.supported || !(res.book.fileId > 0)) return take();
+              function done(ok) {
+                if (account !== accountSerial) return;
+                if (!ok) return take();
+                command("finishedJob", {id:b.id, scope:state.scope}, function (fail, newState) {
+                  if (account !== accountSerial) return;
+                  if (!fail && desk && desk.scope === state.scope && newState && newState.data && Array.isArray(newState.data.jobs)) {
+                    desk.data.jobs = newState.data.jobs;
+                  }
                   take();
                 });
               }
-              if(res.book.downloaded)done(true);
-              else runBatch([res.book],done,state.scope);
+              if (res.book.downloaded) done(true);
+              else runBatch([res.book], done, state.scope);
             });
           }
           take();
