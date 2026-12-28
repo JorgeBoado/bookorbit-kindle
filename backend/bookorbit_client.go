@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-
 	"net/http"
 	"os"
 	"path/filepath"
@@ -397,31 +396,82 @@ func (c *BookOrbitClient) LoginPassword(serverURL, username, password string) (*
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("login fallido (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return nil, authStatusError(resp.StatusCode)
 	}
 	var lr LoginResponse
 	if err := json.Unmarshal(raw, &lr); err != nil || lr.AccessToken == "" {
 		return nil, errors.New("respuesta de login inesperada")
 	}
-	_, err = c.cfgStore.Mutate(func(current *Config) bool {
-		current.clearAuth()
-		current.ServerURL = cfg.ServerURL
-		current.AuthMode = "password"
-		current.Username = username
-		current.AccessToken = lr.AccessToken
-		current.RefreshToken = lr.RefreshToken
-		return true
-	})
+	cfg.clearAuth()
+	cfg.AuthMode = "password"
+	cfg.AccessToken = lr.AccessToken
+	cfg.RefreshToken = lr.RefreshToken
+	me, err := c.verifyCandidate(cfg)
 	if err != nil {
 		return nil, err
 	}
-	return c.AuthMe()
+	_, err = c.cfgStore.Mutate(func(current *Config) bool {
+		current.clearAuth()
+		current.ServerURL = cfg.ServerURL
+		current.AuthMode = cfg.AuthMode
+		current.Username = username
+		if me.Username != "" {
+			current.Username = me.Username
+		}
+		current.AccessToken = cfg.AccessToken
+		current.RefreshToken = cfg.RefreshToken
+		current.verifyProgressOwner(me.ID)
+		return true
+	})
+	return me, err
+}
+
+func authStatusError(code int) error {
+	if code == http.StatusUnauthorized {
+		return errSessionRejected
+	}
+	if code == http.StatusForbidden {
+		return errors.New("HTTP 403: acceso denegado por el servidor")
+	}
+	return fmt.Errorf("no se pudo verificar la cuenta (HTTP %d)", code)
+}
+
+// Check a new login without publishing it to background jobs or replacing the
+// current account on disk. A candidate must never refresh the current session.
+func (c *BookOrbitClient) verifyCandidate(cfg Config) (*AuthMeResponse, error) {
+	if cfg.ServerURL == "" {
+		return nil, errors.New("URL del servidor vacía")
+	}
+	req, err := http.NewRequest(http.MethodGet, cfg.ServerURL+"/api/v1/auth/me", nil)
+	if err != nil {
+		return nil, err
+	}
+	if err = applyAuth(req, cfg); err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, authStatusError(resp.StatusCode)
+	}
+	var me AuthMeResponse
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&me) != nil || me.ID <= 0 {
+		return nil, errors.New("el servidor no confirmó la identidad de la cuenta")
+	}
+	return &me, nil
 }
 
 func (c *BookOrbitClient) AuthMe() (*AuthMeResponse, error) {
 	var me AuthMeResponse
 	if err := c.doJSON("GET", "/api/v1/auth/me", nil, &me); err != nil {
 		return nil, err
+	}
+	if me.ID <= 0 {
+		return nil, errors.New("el servidor no confirmó la identidad de la cuenta")
 	}
 	return &me, nil
 }

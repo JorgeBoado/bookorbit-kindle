@@ -184,8 +184,6 @@ func (c Config) sameAuthSession(other Config) bool {
 }
 
 func (cs *ConfigStore) UpdateReader(r ReaderPrefs) error {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
 	if r.FontSize < 24 {
 		r.FontSize = 24
 	}
@@ -210,8 +208,8 @@ func (cs *ConfigStore) UpdateReader(r ReaderPrefs) error {
 	if r.PdfZoom > 250 {
 		r.PdfZoom = 250
 	}
-	cs.cfg.Reader = r
-	return atomicWriteJSON(cs.path, cs.cfg)
+	_, err := cs.Mutate(func(cfg *Config) bool { cfg.Reader = r; return true })
+	return err
 }
 
 func normalizeServerURL(u string) string {

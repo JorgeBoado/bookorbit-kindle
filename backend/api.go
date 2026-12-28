@@ -181,7 +181,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			"username":    cfg.Username,
 			"deviceLabel": cfg.DeviceLabel,
 			"hasApiKey":   cfg.APIKey != "",
-			"hasToken":    cfg.AccessToken != "",
+			"hasToken":    cfg.AccessToken != "" || cfg.RefreshToken != "",
 			"reader":      cfg.Reader,
 			"lockscreen":  s.lockscreen.Status(),
 		})
@@ -206,7 +206,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	s.syncWriteMu.Lock()
 	defer s.syncWriteMu.Unlock()
 
-	_, err := s.cfg.Mutate(func(cfg *Config) bool {
+	edit := func(cfg *Config) bool {
 		url := cfg.ServerURL
 		mode := cfg.AuthMode
 		if req.ServerURL != nil {
@@ -215,19 +215,19 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if req.AuthMode != nil && (*req.AuthMode == "apikey" || *req.AuthMode == "password") {
 			mode = *req.AuthMode
 		}
-		if url != cfg.ServerURL || mode != cfg.AuthMode {
+		key := ""
+		if req.APIKey != nil {
+			key = strings.TrimSpace(*req.APIKey)
+		}
+		if key != "" {
+			mode = "apikey"
+		}
+		if url != cfg.ServerURL || mode != cfg.AuthMode || key != "" && key != cfg.APIKey {
 			cfg.clearAuth()
+			cfg.APIKey = key
 		}
 		cfg.ServerURL = url
 		cfg.AuthMode = mode
-		if req.APIKey != nil {
-			k := strings.TrimSpace(*req.APIKey)
-			if k != "" && (cfg.APIKey != k || cfg.AuthMode != "apikey") {
-				cfg.clearAuth()
-				cfg.APIKey = k
-				cfg.AuthMode = "apikey"
-			}
-		}
 		if req.DeviceLabel != nil && strings.TrimSpace(*req.DeviceLabel) != "" {
 			cfg.DeviceLabel = strings.TrimSpace(*req.DeviceLabel)
 		}
@@ -235,21 +235,41 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			cfg.Reader = *req.Reader
 		}
 		return true
+	}
+	var me *AuthMeResponse
+	if req.TestAuth {
+		candidate := s.cfg.Get()
+		edit(&candidate)
+		var err error
+		if candidate.AuthMode == "password" && candidate.sameAuthSession(s.cfg.Get()) {
+			me, err = s.client.AuthMe()
+		} else {
+			if candidate.AuthMode == "apikey" && candidate.APIKey == "" {
+				writeErr(w, 400, "Introduce la API key para este servidor")
+				return
+			}
+			me, err = s.client.verifyCandidate(candidate)
+		}
+		if err != nil {
+			writeAccountError(w, err)
+			return
+		}
+	}
+	_, err := s.cfg.Mutate(func(cfg *Config) bool {
+		edit(cfg)
+		if me != nil {
+			if me.Username != "" {
+				cfg.Username = me.Username
+			}
+			cfg.verifyProgressOwner(me.ID)
+		}
+		return true
 	})
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if req.TestAuth {
-		me, err := s.client.AuthMe()
-		if err != nil {
-			writeErr(w, 401, err.Error())
-			return
-		}
-		if err := s.rememberProgressOwner(me); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+	if me != nil {
 		go s.flushDirtyProgress()
 		writeJSON(w, 200, map[string]any{"ok": true, "user": me})
 		return
@@ -271,6 +291,17 @@ func (s *Server) rememberProgressOwner(me *AuthMeResponse) error {
 	return err
 }
 
+func writeAccountError(w http.ResponseWriter, err error) {
+	code := http.StatusBadGateway
+	if errors.Is(err, errSessionRejected) {
+		code = http.StatusUnauthorized
+	}
+	if strings.HasPrefix(err.Error(), "HTTP 403:") {
+		code = http.StatusForbidden
+	}
+	writeErr(w, code, err.Error())
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		writeErr(w, 405, "method not allowed")
@@ -289,11 +320,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	defer s.syncWriteMu.Unlock()
 	me, err := s.client.LoginPassword(req.ServerURL, strings.TrimSpace(req.Username), req.Password)
 	if err != nil {
-		writeErr(w, 401, err.Error())
-		return
-	}
-	if err := s.rememberProgressOwner(me); err != nil {
-		writeErr(w, 500, err.Error())
+		writeAccountError(w, err)
 		return
 	}
 	// Kick off pending sync flush in background.

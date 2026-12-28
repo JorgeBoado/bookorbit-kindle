@@ -249,3 +249,25 @@ for (const name of ["system", "server", "cover"]) {
   assert.equal(element("settings-menu").className, "paper");
 }
 console.log("Settings navigation OK");
+assert.equal(requests.shift().url, "/api/stats");
+r.appState.libraries = [{id:9}];
+r.appState.heroList = [{id:41}];
+r.appState.libCollectionId = 4;
+element("cfg-check").onclick();
+const verify = requests.shift();
+assert.equal(verify.url, "/api/config");
+assert.equal(JSON.stringify(verify.data), '{"testAuth":true}');
+verify.reply(null,{user:{username:"test"}});
+assert.match(element("cfg-status").textContent, /verificada/);
+assert.equal(r.appState.libCollectionId,4);
+element("btn-cfg-logout").onclick();
+requests.shift().reply("No se pudo guardar");
+assert.equal(r.appState.heroList.length,1);
+assert.match(element("cfg-status").textContent,/No se pudo guardar/);
+element("btn-cfg-logout").onclick();
+requests.shift().reply(null,{ok:true});
+assert.equal(r.appState.heroList.length,0);
+assert.equal(r.appState.libraries.length,0);
+assert.equal(r.appState.libCollectionId,0);
+assert.equal(requests.shift().url,"/api/config");
+console.log("Account checks, failed logout and catalog reset OK");

@@ -557,9 +557,10 @@
 
       var cont = data.continueReading || [];
       var recent = data.recent || [];
-      if (data.libraries && data.libraries.length) {
-        appState.libraries = data.libraries;
-      }
+      if (data.online !== false) appState.libraries = data.libraries || [];
+      appState.heroList = cont;
+      appState.heroIdx = 0;
+      updateResumeButton();
 
       if (cont.length === 0 && recent.length === 0) {
         content.innerHTML =
@@ -569,10 +570,6 @@
         $("btn-empty-settings").onclick = renderSettingsView;
         return;
       }
-
-      appState.heroList = cont;
-      appState.heroIdx = 0;
-      updateResumeButton();
 
       // Show 3 covers when hero is present (so entire Home fits cleanly on 1 Kindle screen without scrolling!), or 6 if no hero
       var maxRecent = cont.length > 0 ? 3 : 6;
@@ -732,8 +729,9 @@
 
     // Fetch libraries list if not loaded yet
     if (appState.libraries.length === 0) {
+      var account = accountSerial;
       apiReq("GET", "/api/libraries", null, function (err, res) {
-        if (!err && res && res.items && res.items.length) {
+        if (account === accountSerial && !err && res && res.items && res.items.length) {
           appState.libraries = res.items;
           if (appState.tab === "library" && appState.libCollectionId === 0) {
             loadLibrary();
@@ -923,6 +921,29 @@
   // ===== SETTINGS & AUTH VIEW =====
 
   var settingsRequest = 0;
+  var accountSerial = 0;
+
+  function resetAccountView() {
+    accountSerial++;
+    catalogSerial++;
+    clearTimeout(retryTimer);
+    retryCount = 0;
+    desk = null;
+    if (batch) batch.active = false;
+    appState.config = null;
+    appState.libraries = [];
+    appState.heroList = [];
+    appState.heroIdx = 0;
+    appState.libPage = appState.libLibraryId = appState.libCollectionId = 0;
+    appState.libQuery = appState.libCollectionName = "";
+    appState.collAll = [];
+    appState.dlAll = [];
+    appState.detailBook = null;
+    updateResumeButton();
+    updateSyncBadge(0);
+    setOfflineIndicator(true);
+  }
+
   function renderSettingsView() {
     var request = ++settingsRequest;
     sheetID++; pageTurn=null;
@@ -960,7 +981,7 @@
         '<div id="server-card" class="settings-card'+(connected?' hidden':'')+'">' +
         "<h2>Servidor BookOrbit</h2>" +
         '<div class="status-line" id="cfg-status">' + connText + "</div>" +
-        (connected ? '<button id="cfg-account-toggle" class="btn btn-outline btn-sm" aria-controls="cfg-account" aria-expanded="false">Editar conexión</button>' : "") +
+        (connected ? '<button id="cfg-check" class="btn btn-primary btn-sm">Comprobar conexión</button> <button id="cfg-account-toggle" class="btn btn-outline btn-sm" aria-controls="cfg-account" aria-expanded="false">Editar conexión</button>' : "") +
         '<div id="cfg-account" class="' + (connected ? "hidden" : "") + '">' +
         '<div class="field"><label>URL del servidor</label><input id="cfg-url" class="input" type="url" value="' + esc(cfg.serverUrl || "") + '" placeholder="https://bookorbit.example.com"></div>' +
         '<div class="auth-tabs">' +
@@ -969,11 +990,11 @@
         "</div>" +
         '<div id="box-pass" class="' + (mode === "password" ? "" : "hidden") + '">' +
         '<div class="field"><label>Usuario</label><input id="cfg-user" class="input" type="text" value="' + esc(cfg.username || "") + '" placeholder="tu usuario"></div>' +
-        '<div class="field"><label>Contraseña' + (connected ? " (solo si cambias de cuenta)" : "") + '</label><input id="cfg-pass" class="input" type="password" placeholder="••••••••"></div>' +
+        '<div class="field"><label>Contraseña' + (connected ? " (para iniciar sesión de nuevo)" : "") + '</label><input id="cfg-pass" class="input" type="password" placeholder="••••••••"></div>' +
         '<button id="btn-do-login" class="btn btn-primary btn-block">' + (connected ? "Renovar / cambiar sesión" : "Iniciar sesión y guardar") + "</button>" +
         "</div>" +
         '<div id="box-key" class="' + (mode === "apikey" ? "" : "hidden") + '">' +
-        '<div class="field"><label>API Key de BookOrbit</label><input id="cfg-key" class="input" type="text" placeholder="bok_..."></div>' +
+        '<div class="field"><label>API Key de BookOrbit</label><input id="cfg-key" class="input" type="password" placeholder="bok_..."></div>' +
         '<button id="btn-save-key" class="btn btn-primary btn-block">Guardar API Key y probar</button>' +
         "</div>" +
         "</div></div>" +
@@ -1042,48 +1063,59 @@
         $("box-pass").className = "hidden";
       };
 
+      function submitAccount(path, payload, checkOnly) {
+        var buttons = ["btn-do-login", "btn-save-key", "btn-cfg-logout", "cfg-check"];
+        function disable(value) {
+          buttons.forEach(function (id) { if ($(id)) $(id).disabled = value; });
+        }
+        disable(true);
+        $("cfg-status").textContent = "Comprobando conexión…";
+        apiReq("POST", path, payload, function (err, res) {
+          var current = request === settingsRequest && appState.tab === "settings";
+          if (current) disable(false);
+          if (err) {
+            if (current) $("cfg-status").textContent = "Error: " + err;
+            else showToast(err);
+            return;
+          }
+          if (checkOnly) {
+            if (current) $("cfg-status").textContent = "Conexión verificada con " + cfg.serverUrl;
+            return;
+          }
+          resetAccountView();
+          if (path === "/api/logout") {
+            showToast("Sesión cerrada");
+            renderSettingsView();
+          } else {
+            showToast("Conectado como @" + (res.user && res.user.username || "usuario"));
+            setActiveTab("home");
+          }
+        });
+      }
+      if (connected) $("cfg-check").onclick = function () {
+        submitAccount("/api/config", {testAuth: true}, true);
+      };
       $("btn-do-login").onclick = function () {
-        if (batch) batch.active = false;
-        appState.libraries = [];
-        var btn = this;
-        btn.disabled = true;
-        btn.textContent = "Conectando...";
-        apiReq("POST", "/api/login", {
+        if (!$("cfg-pass").value || !$("cfg-url").value || !$("cfg-user").value) {
+          $("cfg-status").textContent = "Introduce servidor, usuario y contraseña.";
+          return;
+        }
+        submitAccount("/api/login", {
           serverUrl: $("cfg-url").value,
           username: $("cfg-user").value,
           password: $("cfg-pass").value
-        }, function (lerr, res) {
-          btn.disabled = false;
-          btn.textContent = "Iniciar sesión y guardar";
-          if (lerr) {
-            $("cfg-status").textContent = "Error: " + lerr;
-            return;
-          }
-          showToast("Sesión guardada (@" + (res.user && res.user.username ? res.user.username : "usuario") + ")");
-          setActiveTab("home");
         });
       };
-
       $("btn-save-key").onclick = function () {
-        if (batch) batch.active = false;
-        appState.libraries = [];
-        var btn = this;
-        btn.disabled = true;
-        btn.textContent = "Probando...";
-        apiReq("POST", "/api/config", {
+        if (!$("cfg-key").value.trim() || !$("cfg-url").value) {
+          $("cfg-status").textContent = "Introduce el servidor y la API key.";
+          return;
+        }
+        submitAccount("/api/config", {
           serverUrl: $("cfg-url").value,
           authMode: "apikey",
           apiKey: $("cfg-key").value,
           testAuth: true
-        }, function (kerr, res) {
-          btn.disabled = false;
-          btn.textContent = "Guardar API Key y probar";
-          if (kerr) {
-            $("cfg-status").textContent = "Error: " + kerr;
-            return;
-          }
-          showToast("Conectado como @" + (res.user && res.user.username ? res.user.username : "usuario"));
-          setActiveTab("home");
         });
       };
 
@@ -1115,12 +1147,7 @@
         });
       };
       $("btn-cfg-logout").onclick = function () {
-        if (batch) batch.active = false;
-        appState.libraries = [];
-        apiReq("POST", "/api/logout", {}, function () {
-          showToast("Sesión cerrada");
-          renderSettingsView();
-        });
+        submitAccount("/api/logout", {});
       };
       $("btn-cfg-exit").onclick = function () {
         apiReq("POST", "/api/system/exit", {}, function () {});
