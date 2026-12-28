@@ -1,6 +1,7 @@
 {
   "private": true,
   "devDependencies": {
-    "acorn": "8.17.0"
+    "acorn": "8.17.0",
+    "playwright-core": "1.61.1"
   }
 }

@@ -403,6 +403,40 @@
 
   // ===== Book Grid & Agile List Renderers =====
 
+  // The number of rows must also be used for swipe and physical buttons.
+  function catalogPageSize(mode, library) {
+    var height = window.innerHeight || 1540;
+    var compact = window.innerWidth <= 990 || height < 1200;
+    if (mode === "grid") return height < 760 && library ? 3 : 6;
+    var room = height - (compact ? 240 : 334) - (library ? (compact ? 176 : 258) : 0);
+    return Math.max(1, Math.min(7, Math.floor(room / (compact ? 96 : 132))));
+  }
+
+  function fitLibraryStrip() {
+    var strip = $("home-lib-strip");
+    if (!strip || !strip.getBoundingClientRect) return;
+    var pills = strip.getElementsByClassName("lib-pill");
+    var right = strip.getBoundingClientRect().right;
+    for (var i = 1; i < pills.length; i++) {
+      pills[i].style.display = "";
+      if (pills[i].getBoundingClientRect().right > right) pills[i].style.display = "none";
+    }
+  }
+
+  function fitCovers(container) {
+    if (!container || !container.getBoundingClientRect) return;
+    var covers = container.getElementsByClassName("tile-cover-box");
+    if (!covers.length) return;
+    var root = $("content"), pager = root.getElementsByClassName("pager")[0];
+    var edge = pager && pager.offsetHeight ? pager.getBoundingClientRect().top : root.getBoundingClientRect().bottom;
+    var rows = Math.ceil(covers.length / 3);
+    var first = covers[0], tile = first.parentNode;
+    var labels = tile.offsetHeight - first.offsetHeight;
+    var height = Math.floor((edge - container.getBoundingClientRect().top - 6) / rows) - labels;
+    height = Math.max(72, Math.min(height, Math.round(first.offsetWidth * 1.48)));
+    for (var i = 0; i < covers.length; i++) covers[i].style.height = height + "px";
+  }
+
   function renderBookCollection(books, container, forceGrid) {
     if (!books || books.length === 0) {
       container.innerHTML =
@@ -468,6 +502,7 @@
     html += "</div>";
     container.innerHTML = html;
 
+    fitCovers(container);
     var tiles = container.getElementsByClassName("book-tile");
     for (var k = 0; k < tiles.length; k++) {
       (function (idx) {
@@ -514,6 +549,7 @@
       "</div>" +
       "</div>";
 
+    fitCovers($("home-grid"));
     $("hero-open-btn").onclick = function () {
       if (hero.downloaded) openReader(hero);
       else openBookModal(hero, true);
@@ -602,7 +638,7 @@
 
       html +=
         '<div class="section-head">' +
-        '<div class="section-title">' + (data.online ? "Actividad reciente" : "En tu Kindle") + "</div>" +
+        '<div class="section-title">' + (data.online ? "Actividad reciente" : "Última consulta") + "</div>" +
         '<div class="section-right"><button id="home-see-all" class="link-btn">Descubrir</button></div>' +
         "</div>" +
         '<div class="grid-stage' + (cont.length === 0 ? " home-compact" : " home-row-1") + '" id="home-grid"></div>';
@@ -615,6 +651,7 @@
       $("home-see-all").onclick = explore;
       var strip = $("home-lib-strip");
       if (strip) {
+        fitLibraryStrip();
         var pills = strip.getElementsByClassName("lib-pill");
         for (var p = 0; p < pills.length; p++) {
           pills[p].onclick = function () {
@@ -629,7 +666,7 @@
     });
   }
 
-  // ===== LIBRARY VIEW (Zero-Scroll Paginated 3x3 Grid OR Agile 8-Row List!) =====
+  // ===== LIBRARY VIEW (paginated grid or list) =====
 
   function loadLibrary() {
     var content = $("content");
@@ -743,7 +780,7 @@
   function fetchLibraryPage() {
     var serial = ++catalogSerial;
     $("batch-download").disabled = true;
-    var pageSize = appState.viewMode === "list" ? 7 : 6;
+    var pageSize = catalogPageSize(appState.viewMode, true);
     var qs =
       "?q=" + encodeURIComponent(appState.libQuery) +
       "&sort=" + encodeURIComponent(appState.libSort) +
@@ -786,6 +823,7 @@
         '<div class="pager-center">' + (data.online === false ? "Descargas · " : "Pág. ") + (appState.libPage + 1) + " / " + formatNumber(totalPages) + " · " + formatNumber(total) + "</div>" +
         '<div class="pager-right"><button id="lib-next" class="btn btn-outline btn-sm"' + (appState.libPage + 1 >= totalPages ? " disabled" : "") + ">Siguiente ›</button></div>";
 
+      fitCovers(box);
       $("lib-prev").onclick = function () { libraryPrevPage(); };
       $("lib-next").onclick = function () { libraryNextPage(); };
     });
@@ -830,7 +868,7 @@
       content.innerHTML = '<div class="state-box"><h3>Sin colecciones</h3><p>No tienes colecciones creadas en BookOrbit todavía.</p></div>';
       return;
     }
-    var perPage = 7;
+    var perPage = catalogPageSize("list", false);
     var totalPages = Math.max(1, Math.ceil(items.length / perPage));
     if (appState.collPage >= totalPages) appState.collPage = totalPages - 1;
     var slice = items.slice(appState.collPage * perPage, (appState.collPage + 1) * perPage);
@@ -902,7 +940,7 @@
       content.innerHTML = '<div class="state-box"><h3>Sin libros descargados</h3><p>Descarga cualquier EPUB o PDF desde tu biblioteca para leerlo sin Wi-Fi.</p></div>';
       return;
     }
-    var perPage = appState.viewMode === "list" ? 7 : 6;
+    var perPage = catalogPageSize(appState.viewMode, false);
     var totalPages = Math.max(1, Math.ceil(items.length / perPage));
     if (appState.dlPage >= totalPages) appState.dlPage = totalPages - 1;
     var slice = items.slice(appState.dlPage * perPage, (appState.dlPage + 1) * perPage);
@@ -2407,9 +2445,9 @@
     if (pageTurn) {pageTurn(1);return;}
     if (appState.tab === "library") libraryNextPage();
     else if (appState.tab === "collections") {
-      if ((appState.collPage + 1) * 7 < appState.collAll.length) { appState.collPage++; renderCollectionsPage(); }
+      if ((appState.collPage + 1) * catalogPageSize("list", false) < appState.collAll.length) { appState.collPage++; renderCollectionsPage(); }
     } else if (appState.tab === "downloads") {
-      var per = appState.viewMode === "list" ? 7 : 6;
+      var per = catalogPageSize(appState.viewMode, false);
       if ((appState.dlPage + 1) * per < appState.dlAll.length) { appState.dlPage++; renderDownloadsPage(); }
     }
   }
@@ -2637,7 +2675,18 @@
       }
     });
 
+    var resizeTimer;
     window.addEventListener("resize", function () {
+      clearTimeout(resizeTimer);
+      if (!appState.readerMode) {
+        resizeTimer = setTimeout(function () {
+          if (appState.readerMode || pageTurn) return;
+          if (appState.tab === "home") { fitLibraryStrip(); fitCovers($("home-grid")); }
+          if (appState.tab === "downloads" && $("dl-grid")) renderDownloadsPage();
+          if (appState.tab === "collections" && $("content").getElementsByClassName("list-card").length) renderCollectionsPage();
+          if (appState.tab === "library" && $("lib-results") && document.activeElement !== $("lib-search-input")) fetchLibraryPage();
+        }, 180);
+      }
       if (appState.readerMode === "epub" && epubState.chapterData) {
         var frac = epubState.totalPages > 0 ? (epubState.page / epubState.totalPages) : 0;
         layoutEpubColumns(frac, false, epubState.textAnchor || epubAnchorAtPage());
