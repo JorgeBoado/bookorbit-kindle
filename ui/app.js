@@ -281,7 +281,7 @@
 
   function setReaderMode(mode) {
     if(!mode && $("ending"))$("ending").className="reader-drawer hidden";
-    jumps=[]; toolsSerial++;
+    jumps=[]; stopToolRequest();
     if($("reader-tools"))$("reader-tools").className="reader-drawer hidden";
     appState.readerMode = mode;
     setupKindleChrome();
@@ -3255,8 +3255,17 @@
   }
 
   var jumps=[], toolsSerial=0, fontReady="",fontPending="";
-  function toolPane(html,buttons){
+  var activeSearch = null;
+  function stopToolRequest() {
     toolsSerial++;
+    var request = activeSearch;
+    activeSearch = null;
+    if (request && request.abort) {
+      try { request.abort(); } catch (ignored) {}
+    }
+  }
+  function toolPane(html,buttons){
+    stopToolRequest();
     var node=$("reader-tools");
     node.className="reader-drawer";
     node.innerHTML='<div class="paper">'+key("exitTool","Volver al libro")+html+'</div>';
@@ -3265,7 +3274,7 @@
     Object.keys(buttons).forEach(function(id){if($(id))$(id).onclick=buttons[id];});
   }
   function closeTool(){
-    toolsSerial++;
+    stopToolRequest();
     $("reader-tools").className="reader-drawer hidden";
     if(appState.readerMode==="epub")toggleEpubHud(false);
     if(appState.readerMode==="pdf")togglePdfHud(false);
@@ -3323,9 +3332,13 @@
       var token=toolsSerial;
       function step(){
         if(token!==toolsSerial)return;
-        apiReq("GET","/api/tools?op=find&file="+file+"&start="+next+"&q="+encodeURIComponent(q),null,function(err,data){
+        activeSearch = apiReq("GET","/api/tools?op=find&file="+file+"&start="+next+"&q="+encodeURIComponent(q),null,function(err,data){
           if(token!==toolsSerial)return;
+          activeSearch = null;
           if(err){back();showToast(err);return;}
+          if(!Array.isArray(data.hits) || !(data.total >= 0) || !(data.next >= 0) || (data.next <= next && next < data.total)) {
+            back();showToast("Búsqueda incompleta. Vuelve a intentarlo.");return;
+          }
           next=data.next;total=data.total;results=results.concat(data.hits);
           if(next>=total||results.length>=(page+1)*4)draw(page);
           else setTimeout(step,0);

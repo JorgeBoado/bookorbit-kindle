@@ -28,10 +28,14 @@ const context = {
   requests, notices
 };
 vm.runInNewContext(source.replace(init, `
-  apiReq = function(method, url, data, reply) { requests.push({method,url,data,reply}); };
+  apiReq = function(method, url, data, reply) {
+    var request = {method,url,data,reply,abort:function(){this.aborted=true;reply("cancelled");}};
+    requests.push(request);
+    return request;
+  };
   showToast = function(msg) { notices.push(msg); };
   wireEvents();
-  globalThis.reader = {openBookModal,closeBookModal,renderSettingsView,metrics,catchUp,rankBooks,nextVolume,workForm,checkJobs,resetAccountView,readerFullscreen,appState,epubState,runBatch,settingsTools,beginReading,estimate,
+  globalThis.reader = {searchText,openBookModal,closeBookModal,renderSettingsView,metrics,catchUp,rankBooks,nextVolume,workForm,checkJobs,resetAccountView,readerFullscreen,appState,epubState,runBatch,settingsTools,beginReading,estimate,
     setOfflineIndicator,paragraphMark,recordReading,getReading: function(){return reading;}};
 `), context);
 const r = context.reader;
@@ -340,3 +344,17 @@ requests.shift().reply(null,{active:false,done:false});
 assert.match(element("detail-dl-text").textContent,/interrumpida/);
 assert.equal(element("detail-primary-btn").disabled,false);
 console.log("Late downloads, interrupted transfers and removal confirmation OK");
+r.appState.readerMode="epub";
+r.epubState.book={fileId:7};
+r.searchText("texto");
+const findRequest=requests.shift();
+assert.match(findRequest.url,/op=find&file=7/);
+element("stop").onclick();
+assert.equal(findRequest.aborted,true);
+findRequest.reply(null,{next:6,total:12,hits:[]});
+assert.match(element("reader-tools").innerHTML,/Buscar en este libro/);
+r.searchText("texto");
+requests.shift().reply(null,{next:0,total:12,hits:[]});
+assert.match(notices.pop(),/Búsqueda incompleta/);
+assert.equal(requests.length,0);
+console.log("Search cancellation and stalled pagination OK");

@@ -199,6 +199,16 @@ func (pm *PdfManager) pageCachePath(fileID, page, dpi int, crop bool) string {
 	return filepath.Join(pm.cacheDir, fmt.Sprintf("%d", fileID), fmt.Sprintf("p%d_%d_%s.png", page, dpi, cropTag))
 }
 
+// Interrupted writes from older installations can leave a non-empty PNG
+// with an incomplete page. Avoid expanding the image on every cache hit.
+func validPDFPage(data []byte) bool {
+	if !bytes.HasSuffix(data, []byte("\x00\x00\x00\x00IEND\xae\x42\x60\x82")) {
+		return false
+	}
+	size, err := png.DecodeConfig(bytes.NewReader(data))
+	return err == nil && size.Width > 0 && size.Height > 0 && size.Width <= 2601 && size.Height <= 3201
+}
+
 func (pm *PdfManager) RenderPage(fileID int, pdfPath string, page, dpi int, crop bool) ([]byte, error) {
 	return pm.renderPageContext(context.Background(), fileID, pdfPath, page, dpi, crop)
 }
@@ -225,7 +235,7 @@ func (pm *PdfManager) renderPageContext(ctx context.Context, fileID int, pdfPath
 	}()
 
 	outPath := pm.pageCachePath(fileID, page, dpi, crop)
-	if b, err := os.ReadFile(outPath); err == nil && len(b) > 0 {
+	if b, err := os.ReadFile(outPath); err == nil && validPDFPage(b) {
 		rendered = true
 		return b, nil
 	}
@@ -319,7 +329,7 @@ func (pm *PdfManager) renderOne(parent context.Context, pdfPath string, page, dp
 		return nil, err
 	}
 
-	if b, err := os.ReadFile(outPath); err == nil && len(b) > 0 {
+	if b, err := os.ReadFile(outPath); err == nil && validPDFPage(b) {
 		return b, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
@@ -355,6 +365,9 @@ func (pm *PdfManager) renderOne(parent context.Context, pdfPath string, page, dp
 		return nil, err
 	}
 
+	if !validPDFPage(rawBytes) {
+		return nil, fmt.Errorf("imagen incompleta para la página %d", page)
+	}
 	finalBytes := rawBytes
 	if err := parent.Err(); err != nil {
 		return nil, err

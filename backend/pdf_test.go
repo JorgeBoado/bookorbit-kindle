@@ -202,3 +202,82 @@ func TestPdfRetireCancelsPendingAndEvictsOnlyOneBook(t *testing.T) {
 		t.Fatal("clear failed", err)
 	}
 }
+
+func TestPDFCorruptCachedPageRegenerated(t *testing.T) {
+	pm, file, expected := newFakePdfManager(t, "", "")
+	cached := pm.pageCachePath(42, 1, 150, false)
+	if err := os.MkdirAll(filepath.Dir(cached), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cached, expected[:len(expected)-12], 0600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := pm.RenderPage(42, file, 1, 150, false)
+	if err != nil || !bytes.Equal(data, expected) {
+		t.Fatalf("invalid page from interrupted cache: %v", err)
+	}
+	if err := os.WriteFile(os.Getenv("PDF_TEST_PNG"), []byte("truncated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.RenderPage(42, file, 2, 150, false); err == nil {
+		t.Fatal("corrupt output reported as successful")
+	}
+	if _, err := os.Stat(pm.pageCachePath(42, 2, 150, false)); !os.IsNotExist(err) {
+		t.Fatal("corrupt output cached")
+	}
+}
+
+func TestPDFCropAndClearOnlyRenderCache(t *testing.T) {
+	img := image.NewGray(image.Rect(0, 0, 320, 480))
+	for i := range img.Pix {
+		img.Pix[i] = 255
+	}
+	for y := 100; y < 410; y++ {
+		for x := 50; x < 270; x++ {
+			img.SetGray(x, y, color.Gray{Y: 0})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	cropped, err := autoCropGrayscalePNG(buf.Bytes())
+	if err != nil || !validPDFPage(cropped) {
+		t.Fatalf("crop invalid: %v", err)
+	}
+	bounds, err := png.DecodeConfig(bytes.NewReader(cropped))
+	if err != nil || bounds.Width < 220 || bounds.Height < 310 || bounds.Width >= 320 || bounds.Height >= 480 {
+		t.Fatalf("crop bounds %+v %v", bounds, err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := autoCropGrayscalePNGContext(ctx, buf.Bytes()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("did not cancel: %v", err)
+	}
+	for _, hasPDF := range []bool{false, true} {
+		dir, cache := t.TempDir(), t.TempDir()
+		s := &Server{state: NewStateStore(dir, cache)}
+		if hasPDF {
+			s.pdf = NewPdfManager(cache, "")
+		}
+		if err := os.MkdirAll(filepath.Join(cache, "pdf"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(cache, "other")
+		for _, name := range []string{marker, filepath.Join(cache, "pdf", "render.png")} {
+			if err := os.WriteFile(name, cropped, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w := requestJSON(s.handleClearCache, "POST", "/api/cache/clear", "")
+		if w.Code != 200 {
+			t.Fatal(w.Body.String())
+		}
+		if _, err := os.Stat(filepath.Join(cache, "pdf")); !os.IsNotExist(err) {
+			t.Error("render cache was not cleared")
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatal("unrelated cache entry removed")
+		}
+	}
+}
