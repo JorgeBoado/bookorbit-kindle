@@ -75,6 +75,9 @@ exec /bin/cp "$@"
         self.assertFalse((self.root / "tmp/bookorbit-launch").exists())
 
     def test_launch_reuse_and_recovery(self):
+        # Even a power loss between creating the lock and writing the PID
+        # must leave the next launch usable.
+        (self.root / "tmp/bookorbit-launch").mkdir()
         self.launch()
         first = self.pid.read_text().strip()
         self.assertNotEqual(first, "555")

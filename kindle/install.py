@@ -92,7 +92,7 @@ def install(dist, root):
     if valid_pdf_bundle(dist / pdf):
         sources = [p for p in (dist / pdf).rglob("*") if p.is_file()]
         if any(not populated(root / p.relative_to(dist)) or
-               (root / p.relative_to(dist)).stat().st_size != p.stat().st_size for p in sources):
+               not filecmp.cmp(p, root / p.relative_to(dist), shallow=False) for p in sources):
             for src in sources:
                 files[src.relative_to(dist).as_posix()] = src
             names.append(pdf)

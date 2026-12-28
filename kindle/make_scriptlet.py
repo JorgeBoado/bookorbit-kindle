@@ -143,12 +143,16 @@ mkdir -p "$LOCAL_DIR" "$DATA_DIR/books" "$DATA_DIR/covers" /tmp/bookorbit_cache 
 # Serialize double taps without leaving a permanent lock after a crash.
 LOCK="/tmp/bookorbit-launch"
 if ! mkdir "$LOCK" 2>/dev/null; then
-    owner="$(cat "$LOCK/pid" 2>/dev/null)" || exit 1
-    case "$owner" in ''|*[!0-9]*) exit 1 ;; esac
-    [ ! -d "/proc/$owner" ] || exit 0
+    # A previous launch may have stopped between mkdir and writing pid.
+    # Give a concurrent launcher one second to finish that small window.
+    if [ ! -s "$LOCK/pid" ]; then sleep 1; fi
+    owner="$(cat "$LOCK/pid" 2>/dev/null)" || owner=""
+    case "$owner" in
+        ''|*[!0-9]*) ;;
+        *) [ ! -d "/proc/$owner" ] || exit 0 ;;
+    esac
     rm -f "$LOCK/pid" && rmdir "$LOCK" && mkdir "$LOCK" || exit 1
 fi
-echo "$$" > "$LOCK/pid" || exit 1
 STAGE="$LOCAL_DIR/.launch-$$"
 cleanup_launch() {
     rm -rf "$STAGE"
@@ -157,6 +161,7 @@ cleanup_launch() {
 }
 trap cleanup_launch EXIT
 trap 'exit 1' HUP INT TERM
+echo "$$" > "$LOCK/pid" || exit 1
 mkdir -m 700 "$STAGE" || exit 1
 
 # Validate the complete UUID shape expected by the daemon. A truncated

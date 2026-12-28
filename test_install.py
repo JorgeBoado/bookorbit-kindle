@@ -56,6 +56,18 @@ class TestInstall(unittest.TestCase):
             self.assertEqual(((previous if changed else self.root) / name).read_bytes(), value)
         self.assertEqual((self.data / "ui/app.js").read_bytes(), (self.ui / "app.js").read_bytes())
 
+    def test_same_size_pdf_repair_and_preservation(self):
+        install.install(self.dist, self.root)
+        tool = self.data / "bin/mupdf/mutool"
+        original = (self.pdf / "mutool").read_bytes()
+        damaged = b"x" * len(original)
+        tool.write_bytes(damaged)
+        previous = install.install(self.dist, self.root)
+        self.assertEqual(tool.read_bytes(), original)
+        self.assertEqual((previous / "bookorbit/bin/mupdf/mutool").read_bytes(), damaged)
+        previous = install.install(self.dist, self.root)
+        self.assertFalse((previous / "bookorbit/bin/mupdf").exists())
+
     def test_copy_failure_and_incomplete_distribution(self):
         self.seed()
         with patch.object(install, "copy_verified", side_effect=OSError("disk full")):
