@@ -252,7 +252,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			cfg.DeviceLabel = strings.TrimSpace(*req.DeviceLabel)
 		}
 		if req.Reader != nil {
-			cfg.Reader = *req.Reader
+			cfg.Reader = req.Reader.normalized()
 		}
 		return true
 	}
@@ -403,12 +403,16 @@ func (s *Server) handleReaderPrefs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	var prefs ReaderPrefs
-	if err := json.NewDecoder(r.Body).Decode(&prefs); err != nil {
+	var prefs json.RawMessage
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10)).Decode(&prefs); err != nil {
 		writeErr(w, 400, "JSON inválido")
 		return
 	}
 	if err := s.cfg.UpdateReader(prefs); err != nil {
+		if errors.Is(err, errReaderPrefs) {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1330,10 +1334,13 @@ func (s *Server) pushOneProgress(lp *LocalProgress) (*ReadingProgressWriteResult
 }
 
 func (s *Server) flushDirtyProgress() (int, error) {
+	return s.flushScopedProgress(s.cfg.Get().progressScope())
+}
+
+func (s *Server) flushScopedProgress(scope string) (int, error) {
 	// Drain one finite snapshot, yielding between requests so account changes
 	// and newer page turns can supersede pending work.
 	const maxWrites = 25
-	scope := s.cfg.Get().progressScope()
 	dirty := s.state.DirtyProgressList(scope)
 	sort.Slice(dirty, func(i, j int) bool { return dirty[i].FileID < dirty[j].FileID })
 	total := 0
@@ -1465,16 +1472,27 @@ func (s *Server) handleSyncFlush(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	n, err := s.flushDirtyProgress()
-	if err != nil {
-		writeErr(w, 502, err.Error())
+	scope := s.cfg.Get().progressScope()
+	if scope == "" {
+		writeErr(w, 409, "Comprueba la conexión de tu cuenta antes de sincronizar")
 		return
 	}
-	writeJSON(w, 200, map[string]any{
-		"ok":          true,
+	n, err := s.flushScopedProgress(scope)
+	if s.cfg.Get().progressScope() != scope {
+		writeErr(w, 409, "Cambió la cuenta de lectura")
+		return
+	}
+	result := map[string]any{
+		"ok":          err == nil,
 		"syncedCount": n,
-		"pendingSync": len(s.state.DirtyProgressList(s.cfg.Get().progressScope())),
-	})
+		"pendingSync": len(s.state.DirtyProgressList(scope)),
+	}
+	if err != nil {
+		result["error"] = "Quedan avances sin confirmar. Revisa la conexión y vuelve a intentarlo."
+		writeJSON(w, 502, result)
+		return
+	}
+	writeJSON(w, 200, result)
 }
 
 // ensureDownloadOwner is used with syncWriteMu held. It verifies pre-upgrade

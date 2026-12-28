@@ -351,13 +351,7 @@
   function toggleViewMode() {
     appState.viewMode = (appState.viewMode === "grid") ? "list" : "grid";
     updateViewModeButton();
-    // Save preference quietly
-    apiReq("GET", "/api/config", null, function (err, cfg) {
-      if (!err && cfg && cfg.reader) {
-        cfg.reader.viewMode = appState.viewMode;
-        apiReq("POST", "/api/reader-prefs", cfg.reader, function () {});
-      }
-    });
+    saveReaderPrefs({viewMode:appState.viewMode});
     if (appState.tab === "library") {
       appState.libPage = 0;
       fetchLibraryPage();
@@ -415,10 +409,14 @@
   }
 
   function flushPendingSync(notify) {
+    var account = accountSerial;
     apiReq("POST", "/api/sync/flush", {}, function (err, res) {
+      if (account !== accountSerial) return;
       if (err) {
         syncTrouble=true;
-        if (notify) showToast("No se pudo sincronizar. " + err, 4200);
+        var partial = res && res.syncedCount > 0;
+        if (res && typeof res.pendingSync === "number") updateSyncBadge(res.pendingSync);
+        if (notify) showToast(partial ? res.syncedCount + " sincronizados · " + res.pendingSync + " pendientes" : "No se pudo sincronizar. " + err, 4200);
         return;
       }
       syncTrouble=!!res.pendingSync;
@@ -1007,6 +1005,7 @@
     desk = null;
     batch = null;
     checkingJobs = false;
+    flushing = syncTrouble = false;
     detailSerial++;
     clearTimeout(appState.dlTimer);
     appState.config = null;
@@ -1631,14 +1630,19 @@
     });
   }
 
+  function saveReaderPrefs(patch) {
+    apiReq("POST", "/api/reader-prefs", patch, function (err) {
+      if (err) showToast("No se guardaron los ajustes. " + err, 4200);
+    });
+  }
+
   function toggleNight() {
     var mode = appState.readerMode;
     var prefs = mode === "pdf" ? pdfState.prefs : epubState.prefs;
     if (!prefs) return;
     prefs.night = !prefs.night;
     applyNight(mode, prefs);
-    prefs.viewMode = appState.viewMode;
-    apiReq("POST", "/api/reader-prefs", prefs, function (err) { if (err) showToast(err); });
+    saveReaderPrefs({night:prefs.night});
   }
 
   function applyNight(mode, prefs) {
@@ -2326,8 +2330,12 @@
     var anchor = epubState.textAnchor || epubAnchorAtPage();
     applyEpubPrefsDOM();
     layoutEpubColumns(curFrac, false, anchor);
-    epubState.prefs.viewMode = appState.viewMode;
-    apiReq("POST", "/api/reader-prefs", epubState.prefs, function () {});
+    var p = epubState.prefs;
+    saveReaderPrefs({
+      fontFamily:p.fontFamily, fontSize:p.fontSize, lineHeight:p.lineHeight,
+      marginX:p.marginX, marginY:p.marginY, ragged:p.ragged,
+      noHyphens:p.noHyphens, footer:p.footer, night:p.night
+    });
   }
 
   // =========================================================================
@@ -2766,7 +2774,7 @@
     $("pdf-crop-toggle").onclick = function () {
       pdfState.prefs.pdfCrop = !pdfState.prefs.pdfCrop;
       updatePdfOptsDOM();
-      apiReq("POST", "/api/reader-prefs", pdfState.prefs, function () {});
+      saveReaderPrefs({pdfCrop:pdfState.prefs.pdfCrop});
       loadPdfPage(pdfState.page);
     };
     var dpiBtns = $("pdf-opt-panel").getElementsByClassName("seg-btn");
@@ -2776,7 +2784,7 @@
         if (dpi) {
           pdfState.prefs.pdfDpi = dpi;
           updatePdfOptsDOM();
-          apiReq("POST", "/api/reader-prefs", pdfState.prefs, function () {});
+          saveReaderPrefs({pdfDpi:dpi});
           loadPdfPage(pdfState.page);
         }
       };
@@ -3431,7 +3439,7 @@
       '<h3>Texto</h3>'+key("type","Fuentes")+key("align",prefs.ragged?"A la izquierda":"Justificado")+key("split",prefs.noHyphens?"Sin guiones":"Guiones auto"):"")+'<h3>Progreso</h3>';
     function apply(refresh){
       if(epub){applyNight("epub",prefs);saveEpubPrefsAndReflow();}
-      else {apiReq("POST","/api/reader-prefs",prefs,function(){});updatePdfFooter();}
+      else {saveReaderPrefs({footer:prefs.footer});updatePdfFooter();}
       if(refresh)readerDesign();else closeTool();
     }
     function profile(night,size,line,margin){
@@ -3622,11 +3630,14 @@
   function catchUp(){
     if(flushing)return;
     flushing=true;
+    var account = accountSerial;
     apiReq("GET","/api/health",null,function(err,h){
+      if(account!==accountSerial)return;
       if(err||!h.hasAuth||!h.pendingSync){flushing=false;return;}
       apiReq("POST","/api/sync/flush",{},function(e,res){
+        if(account!==accountSerial)return;
         flushing=false;syncTrouble=!!e||!!res.pendingSync;
-        if(!e)updateSyncBadge(res.pendingSync);
+        if(res&&typeof res.pendingSync==="number")updateSyncBadge(res.pendingSync);
       });
     });
   }

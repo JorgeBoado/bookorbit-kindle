@@ -106,7 +106,7 @@ func TestDamagedStoresArePreserved(t *testing.T) {
 	}
 	cs := NewConfigStore(dir)
 	st := NewStateStore(dir, t.TempDir())
-	if err := cs.UpdateReader(ReaderPrefs{}); err == nil {
+	if err := cs.UpdateReader([]byte("{}")); err == nil {
 		t.Error("overwrote unreadable settings")
 	}
 	if err := st.PutLocalBook(&LocalBook{FileID: 1}); err == nil {

@@ -103,9 +103,7 @@ func (cs *ConfigStore) load() {
 	if c.Reader.PdfZoom < 80 || c.Reader.PdfZoom > 250 {
 		c.Reader.PdfZoom = 100
 	}
-	if c.Reader.ViewMode != "list" {
-		c.Reader.ViewMode = "grid"
-	}
+	c.Reader = c.Reader.normalized()
 	if c.DeviceLabel == "" {
 		c.DeviceLabel = "Kindle"
 	}
@@ -195,32 +193,38 @@ func (c Config) sameAuthSession(other Config) bool {
 		c.APIKey == other.APIKey && c.Username == other.Username
 }
 
-func (cs *ConfigStore) UpdateReader(r ReaderPrefs) error {
-	if r.FontSize < 24 {
-		r.FontSize = 24
+func (r ReaderPrefs) normalized() ReaderPrefs {
+	r.FontSize = min(76, max(24, r.FontSize))
+	r.LineHeight = min(2.4, max(1.1, r.LineHeight))
+	r.PdfDpi = min(260, max(100, r.PdfDpi))
+	r.PdfZoom = min(250, max(80, r.PdfZoom))
+	if r.ViewMode != "list" {
+		r.ViewMode = "grid"
 	}
-	if r.FontSize > 76 {
-		r.FontSize = 76
+	if r.MarginX < 0 || r.MarginX > 160 {
+		r.MarginX = defaultConfig().Reader.MarginX
 	}
-	if r.LineHeight < 1.1 {
-		r.LineHeight = 1.1
+	if r.MarginY < 0 || r.MarginY > 160 {
+		r.MarginY = defaultConfig().Reader.MarginY
 	}
-	if r.LineHeight > 2.4 {
-		r.LineHeight = 2.4
+	return r
+}
+
+var errReaderPrefs = fmt.Errorf("ajustes de lectura inválidos")
+
+// Merge only the changed fields under the config lock. A view switch should
+// not write back an old copy of the active reader's typography or PDF options.
+func (cs *ConfigStore) UpdateReader(patch json.RawMessage) error {
+	updated, err := cs.Mutate(func(cfg *Config) bool {
+		if len(patch) == 0 || patch[0] != '{' || json.Unmarshal(patch, &cfg.Reader) != nil {
+			return false
+		}
+		cfg.Reader = cfg.Reader.normalized()
+		return true
+	})
+	if err == nil && !updated {
+		return errReaderPrefs
 	}
-	if r.PdfDpi < 100 {
-		r.PdfDpi = 100
-	}
-	if r.PdfDpi > 260 {
-		r.PdfDpi = 260
-	}
-	if r.PdfZoom < 80 {
-		r.PdfZoom = 80
-	}
-	if r.PdfZoom > 250 {
-		r.PdfZoom = 250
-	}
-	_, err := cs.Mutate(func(cfg *Config) bool { cfg.Reader = r; return true })
 	return err
 }
 

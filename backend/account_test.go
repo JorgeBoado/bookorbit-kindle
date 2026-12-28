@@ -87,7 +87,7 @@ func TestFailedPreferenceWritePreservesReader(t *testing.T) {
 	if err := os.Mkdir(store.path+".tmp", 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.UpdateReader(ReaderPrefs{FontSize: 55}); err == nil || store.Get() != before {
+	if err := store.UpdateReader([]byte(`{"fontSize":55}`)); err == nil || store.Get() != before {
 		t.Fatal("failed preference write published to memory")
 	}
 }
@@ -226,5 +226,60 @@ func TestSessionWithoutRefreshIsVisible(t *testing.T) {
 		if w.Code != 200 || !strings.Contains(w.Body.String(), `"hasRefreshToken":false`) || strings.Contains(w.Body.String(), "private-token") {
 			t.Errorf("incorrect session flags: %s", w.Body.String())
 		}
+	}
+}
+
+func TestIndependentReaderPreferencesSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{cfg: NewConfigStore(dir), state: NewStateStore(dir, t.TempDir())}
+	settings := []string{`{"fontSize":56,"fontFamily":"file:Mia.ttf","night":true}`, `{"pdfCrop":false,"pdfDpi":210}`, `{"viewMode":"list"}`}
+	var wg sync.WaitGroup
+	for _, patch := range settings {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w := requestJSON(s.handleReaderPrefs, "POST", "/api/reader-prefs", patch)
+			if w.Code != 200 {
+				t.Errorf("%s returned %d", patch, w.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	prefs := NewConfigStore(dir).Get().Reader
+	if !prefs.Night || prefs.FontSize != 56 || prefs.FontFamily != "file:Mia.ttf" || prefs.PdfCrop || prefs.PdfDpi != 210 || prefs.MarginX != 56 || prefs.ViewMode != "list" {
+		t.Fatalf("preferences lost after restart: %+v", prefs)
+	}
+	for _, bad := range []string{"null", "[]", `{"viewMode":"grid","pdfCrop":"no"}`} {
+		w := requestJSON(s.handleReaderPrefs, "POST", "/api/reader-prefs", bad)
+		if w.Code != 400 || s.cfg.Get().Reader != prefs {
+			t.Errorf("accepted invalid prefs %s", bad)
+		}
+	}
+	h := requestJSON(s.handleHealth, "GET", "/api/health", "")
+	if h.Code != 200 || !strings.Contains(h.Body.String(), `"viewMode":"list"`) {
+		t.Fatal(h.Body.String())
+	}
+}
+
+func TestFlushReportsPartialSuccessAndMissingSession(t *testing.T) {
+	s := fakeSyncServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"results":[{"fileId":11,"status":"saved"}]}`)
+	})
+	scope := s.cfg.Get().progressScope()
+	for _, id := range []int{11, 12} {
+		if err := s.state.SaveProgress(&LocalProgress{FileID: id, ProgressScope: scope, Page: 2, Dirty: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := requestJSON(s.handleSyncFlush, "POST", "/api/sync/flush", "")
+	if w.Code != 502 || !strings.Contains(w.Body.String(), `"pendingSync":1`) || !strings.Contains(w.Body.String(), `"syncedCount":1`) {
+		t.Fatalf("partial progress: %s", w.Body.String())
+	}
+	requestJSON(s.handleLogout, "POST", "/api/logout", "")
+	if w := requestJSON(s.handleSyncFlush, "POST", "/api/sync/flush", ""); w.Code != 409 {
+		t.Fatalf("incorrect success for no session: %s", w.Body.String())
+	}
+	if len(s.state.DirtyProgressList(scope)) != 1 {
+		t.Fatal("logout dropped unsent page")
 	}
 }
