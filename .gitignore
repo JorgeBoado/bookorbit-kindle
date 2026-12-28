@@ -4,3 +4,4 @@ backend/cacerts.pem
 *.tmp
 .DS_Store
 __pycache__/
+node_modules/

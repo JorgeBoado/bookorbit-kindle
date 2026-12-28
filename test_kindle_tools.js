@@ -31,7 +31,7 @@ vm.runInNewContext(source.replace(init, `
   apiReq = function(method, url, data, reply) { requests.push({method,url,data,reply}); };
   showToast = function(msg) { notices.push(msg); };
   wireEvents();
-  globalThis.reader = {metrics,catchUp,rankBooks,nextVolume,workForm,checkJobs,readerFullscreen,appState,epubState,runBatch,settingsTools,beginReading,estimate,
+  globalThis.reader = {renderSettingsView,metrics,catchUp,rankBooks,nextVolume,workForm,checkJobs,readerFullscreen,appState,epubState,runBatch,settingsTools,beginReading,estimate,
     setOfflineIndicator,paragraphMark,recordReading,getReading: function(){return reading;}};
 `), context);
 const r = context.reader;
@@ -235,3 +235,17 @@ assert.equal(flush.url,"/api/sync/flush");
 flush.reply(null,{pendingSync:0});
 assert.equal(requests.length,0);
 console.log("Calendar, reading speed, goals and deduplicated reconnect sync OK");
+
+r.renderSettingsView();
+const config = requests.shift();
+assert.equal(config.url, "/api/config");
+config.reply(null, {hasToken: true, serverUrl: "https://example.org"});
+for (const name of ["system", "server", "cover"]) {
+  element("open-" + name).onclick();
+  assert.equal(element(name + "-card").className, "settings-card");
+  assert.equal(element("settings-menu").className, "paper hidden");
+  element("return-settings").onclick();
+  assert.equal(element(name + "-card").className, "settings-card hidden");
+  assert.equal(element("settings-menu").className, "paper");
+}
+console.log("Settings navigation OK");
