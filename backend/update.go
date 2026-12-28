@@ -146,7 +146,11 @@ func applyUpdate(root string, src io.Reader, asset updateAsset) error {
 		if err != nil {
 			return err
 		}
-		out, err := os.Create(path)
+		mode := os.FileMode(0644)
+		if f.Name == "bookorbit/bin/bookorbitd" || f.Name == "documents/BookOrbit.sh" {
+			mode = 0755
+		}
+		out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 		if err != nil {
 			in.Close()
 			return err

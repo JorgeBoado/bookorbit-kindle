@@ -60,7 +60,7 @@ func TestUpdate(t *testing.T) {
 			t.Fatalf("unexpected %s", path)
 		}
 	}
-	if apply(pack(""), true) == nil || apply(pack("bookorbit/config.json"), false) == nil || apply(pack("../x"), false) == nil {
+	if apply(pack(""), true) == nil || apply(pack("bookorbit/ui/app.js"), false) == nil || apply(pack("bookorbit/config.json"), false) == nil || apply(pack("../x"), false) == nil {
 		t.Fatal("accepted invalid package")
 	}
 	if apply(pack(""), false) == nil {
@@ -73,6 +73,12 @@ func TestUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("bookorbit/ui/app.js", "updated")
+	for _, name := range []string{"documents/BookOrbit.sh", "bookorbit/bin/bookorbitd"} {
+		info, err := os.Stat(filepath.Join(root, name))
+		if err != nil || info.Mode()&0100 == 0 {
+			t.Fatalf("missing executable: %s", name)
+		}
+	}
 	check("bookorbit/state.json", "original")
 	check("bookorbit/config.json", "original")
 	if path := os.Getenv("BOOKORBIT_TEST_UPDATE"); path != "" {

@@ -37,5 +37,6 @@ jobs:
           bash -n build.sh
           bash -n kindle/install_to_kindle.sh
           python3 -m py_compile test_e2e.py
+          python3 -m unittest -v test_install
           python3 kindle/make_scriptlet.py "$RUNNER_TEMP/BookOrbit.sh"
           sh -n "$RUNNER_TEMP/BookOrbit.sh"
