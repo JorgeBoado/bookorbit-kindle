@@ -24,6 +24,7 @@ jobs:
           cp /etc/ssl/certs/ca-certificates.crt cacerts.pem
           go test -race ./...
           go vet ./...
+          go build -trimpath -o "$RUNNER_TEMP/bookorbitd-host" .
           CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -o "$RUNNER_TEMP/bookorbitd-armhf" .
       - name: Check reader and installer
         run: |
@@ -34,6 +35,7 @@ jobs:
           node test_reader_state.js
           node test_kindle_tools.js
           node test_browser.js
+          BOOKORBIT_DAEMON="$RUNNER_TEMP/bookorbitd-host" node test_session.js
           bash -n build.sh
           bash -n kindle/install_to_kindle.sh
           python3 -m py_compile test_e2e.py

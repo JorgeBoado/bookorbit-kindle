@@ -143,7 +143,7 @@ func main() {
 	}
 
 	handler := restrictLocalAPI(mux, session)
-	log.Printf("bookorbitd listening on %s (data=%s, cache=%s)", *addr, *dataDir, *cacheDir)
+	log.Printf("bookorbitd listening on %s (data=%s, cache=%s)", listener.Addr(), *dataDir, *cacheDir)
 	if err := http.Serve(listener, handler); err != nil {
 		lockscreen.Disable()
 		log.Fatalf("server error: %v", err)
