@@ -149,3 +149,50 @@ func TestLocalEPUBSample(t *testing.T) {
 	}
 	t.Logf("%d spine entries and %d paragraphs", len(ep.meta.Spine), paragraphs)
 }
+
+func TestRefreshAfterUnauthorized(t *testing.T) {
+	for _, status := range []int{503, 401} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			var calls atomic.Int32
+			s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/auth/refresh":
+					if calls.Add(1) == 1 {
+						w.WriteHeader(status)
+						return
+					}
+					fmt.Fprint(w, `{"accessToken":"new","refreshToken":"rotated"}`)
+				case "/api/v1/books/query":
+					if r.Header.Get("Authorization") != "Bearer new" {
+						w.WriteHeader(401)
+						return
+					}
+					fmt.Fprint(w, `{"items":[],"total":1}`)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+			})
+			cfg := s.cfg.Get()
+			cfg.AuthMode = "password"
+			cfg.APIKey = ""
+			cfg.AccessToken = "old"
+			cfg.RefreshToken = "original"
+			cfg.verifyProgressOwner(1)
+			if err := s.cfg.Save(cfg); err != nil {
+				t.Fatal(err)
+			}
+			page, err := s.client.QueryBooks("", "", "", 0, 6, 0, 0, "")
+			saved := NewConfigStore(s.state.dataDir).Get()
+			if status == 401 {
+				if err == nil || !strings.HasPrefix(err.Error(), "HTTP 401:") || calls.Load() != 1 || saved.RefreshToken != "original" {
+					t.Fatalf("expected one rejection, got %v, calls=%d", err, calls.Load())
+				}
+				return
+			}
+			if err != nil || page.Total != 1 || calls.Load() != 2 || saved.RefreshToken != "rotated" || saved.progressScope() != cfg.progressScope() {
+				t.Fatalf("failed recovery: %v, calls=%d", err, calls.Load())
+			}
+		})
+	}
+}
