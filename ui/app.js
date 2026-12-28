@@ -167,7 +167,8 @@
       '<div class="cover-placeholder-author">' + author + "</div>" +
       "</div>";
     if (!book.hasCover) return ph;
-    var url = imageURL("/api/cover/" + book.id);
+    var url = imageURL("/api/cover/" + book.id + "?scope=" + encodeURIComponent(book.scope || "") +
+      (book.localOnly ? "&local=" + book.fileId : ""));
     return ph + '<img src="' + url + '" alt="" onerror="this.style.display=\'none\'">';
   }
 
@@ -344,8 +345,9 @@
   }
 
   function toggleBookReadStatus(book, cb) {
+    if (book.localOnly) { if (cb) cb("Solo en Kindle"); return; }
     var nextStatus = (book.readStatus === "read") ? "unread" : "read";
-    apiReq("POST", "/api/book/" + book.id + "/status", { status: nextStatus }, function (err) {
+    apiReq("POST", "/api/book/" + book.id + "/status", { status: nextStatus, scope: book.scope || "" }, function (err) {
       if (err) {
         showToast("Error actualizando estado: " + err, 3000);
         if (cb) cb(err);
@@ -516,6 +518,7 @@
       if (hero.downloaded) openReader(hero);
       else openBookModal(hero, true);
     };
+    if (hero.localOnly) $("hero-read-btn").className = "hidden";
     $("hero-read-btn").onclick = function () {
       var btn = this;
       btn.disabled = true;
@@ -639,13 +642,13 @@
         '<div class="section-right"><button id="lib-clear-coll" class="btn btn-outline btn-sm">× Quitar colección</button></div>' +
         "</div>";
     } else if (appState.libraries.length > 0) {
-      scopeHtml = '<div class="lib-strip" id="lib-pills">';
-      scopeHtml += '<button class="lib-pill' + (appState.libLibraryId === 0 ? " active" : "") + '" data-libid="0">Todas</button>';
-      for (var i = 0; i < Math.min(5, appState.libraries.length); i++) {
+      scopeHtml = '<div class="lib-strip"><select class="select" id="lib-picker" aria-label="Biblioteca">' +
+        '<option value="0">Todas las bibliotecas</option>';
+      for (var i = 0; i < appState.libraries.length; i++) {
         var lb = appState.libraries[i];
-        scopeHtml += '<button class="lib-pill' + (appState.libLibraryId === lb.id ? " active" : "") + '" data-libid="' + lb.id + '">' + esc(lb.name) + "</button>";
+        scopeHtml += '<option value="' + lb.id + '"' + (appState.libLibraryId === lb.id ? " selected" : "") + '>' + esc(lb.name) + "</option>";
       }
-      scopeHtml += "</div>";
+      scopeHtml += "</select></div>";
     }
 
     content.innerHTML =
@@ -685,17 +688,11 @@
       };
     }
 
-    var libPills = $("lib-pills");
-    if (libPills) {
-      var lp = libPills.getElementsByClassName("lib-pill");
-      for (var p = 0; p < lp.length; p++) {
-        lp[p].onclick = function () {
-          appState.libLibraryId = parseInt(this.getAttribute("data-libid"), 10) || 0;
-          appState.libPage = 0;
-          loadLibrary();
-        };
-      }
-    }
+    if ($("lib-picker")) $("lib-picker").onchange = function () {
+      appState.libLibraryId = parseInt(this.value, 10) || 0;
+      appState.libPage = 0;
+      fetchLibraryPage();
+    };
 
     $("lib-search-btn").onclick = function () {
       appState.libQuery = $("lib-search-input").value;
@@ -745,6 +742,7 @@
 
   function fetchLibraryPage() {
     var serial = ++catalogSerial;
+    $("batch-download").disabled = true;
     var pageSize = appState.viewMode === "list" ? 7 : 6;
     var qs =
       "?q=" + encodeURIComponent(appState.libQuery) +
@@ -775,11 +773,17 @@
       var size = data.size || pageSize;
       var totalPages = Math.max(1, Math.ceil(total / size));
       appState.libTotalPages = totalPages;
+      if (data.online === false) appState.libPage = data.page || 0;
+      if (appState.libPage >= totalPages) {
+        appState.libPage = totalPages - 1;
+        fetchLibraryPage();
+        return;
+      }
 
       pager.className = "pager";
       pager.innerHTML =
         '<div class="pager-left"><button id="lib-prev" class="btn btn-outline btn-sm"' + (appState.libPage <= 0 ? " disabled" : "") + ">‹ Anterior</button></div>" +
-        '<div class="pager-center">Pág. ' + (appState.libPage + 1) + " / " + formatNumber(totalPages) + " · " + formatNumber(total) + "</div>" +
+        '<div class="pager-center">' + (data.online === false ? "Descargas · " : "Pág. ") + (appState.libPage + 1) + " / " + formatNumber(totalPages) + " · " + formatNumber(total) + "</div>" +
         '<div class="pager-right"><button id="lib-next" class="btn btn-outline btn-sm"' + (appState.libPage + 1 >= totalPages ? " disabled" : "") + ">Siguiente ›</button></div>";
 
       $("lib-prev").onclick = function () { libraryPrevPage(); };
@@ -804,10 +808,11 @@
   // ===== COLLECTIONS VIEW (Paginated!) =====
 
   function loadCollections() {
+    var serial = ++catalogSerial;
     var content = $("content");
     content.innerHTML = '<div class="state-box"><p>Cargando colecciones...</p></div>';
     apiReq("GET", "/api/collections", null, function (err, data) {
-      if(appState.tab!=="collections"||pageTurn)return;
+      if(serial !== catalogSerial || appState.tab!=="collections"||pageTurn)return;
       if (err) {
         content.innerHTML = '<div class="state-box"><h3>Sin conexión</h3><p>' + esc(err) + "</p></div>";
         return;
@@ -875,10 +880,11 @@
   // ===== DOWNLOADS / OFFLINE VIEW (Paginated!) =====
 
   function loadDownloads() {
+    var serial = ++catalogSerial;
     var content = $("content");
     content.innerHTML = '<div class="state-box"><p>Cargando descargas...</p></div>';
     apiReq("GET", "/api/downloads", null, function (err, data) {
-      if(appState.tab!=="downloads")return;
+      if(serial !== catalogSerial || appState.tab!=="downloads")return;
       if (err) {
         content.innerHTML = '<div class="state-box"><h3>Error</h3><p>' + esc(err) + "</p></div>";
         return;
@@ -1159,6 +1165,7 @@
 
   function openBookModal(book, autoDownload) {
     appState.detailBook = book;
+    $("book-links").style.display = book.localOnly ? "none" : "";
     $("book-links").onclick=function(){moreBook(book);};
     if (appState.dlTimer) {
       clearInterval(appState.dlTimer);
@@ -1280,7 +1287,7 @@
     $("detail-modal").className = "modal";
     $("detail-sheet").scrollTop = $("detail-desc").scrollTop = 0;
 
-    if (!book.description && appState.online) {
+    if (!book.localOnly && !book.description && appState.online) {
       apiReq("GET", "/api/book/" + book.id, null, function (err, res) {
         if (!err && res && res.book && appState.detailBook && appState.detailBook.id === book.id) {
           if (res.book.description) {
@@ -1353,6 +1360,7 @@
 
   function downloadPayload(book) {
     return {
+      scope: book.scope || "",
       bookId: book.id,
       fileId: book.fileId,
       format: book.format,

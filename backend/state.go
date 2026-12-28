@@ -58,15 +58,15 @@ type StateFile struct {
 }
 
 type StateStore struct {
-	mu           sync.RWMutex
-	dataDir      string
-	booksDir     string
-	coversDir    string
-	cacheDir     string
-	statePath    string
-	libCachePath string
-	state        StateFile
-	downloads    map[int]*DownloadStatus
+	mu        sync.RWMutex
+	dataDir   string
+	booksDir  string
+	coversDir string
+	cacheDir  string
+	statePath string
+	cacheMu   sync.Mutex
+	state     StateFile
+	downloads map[int]*DownloadStatus
 }
 
 func NewStateStore(dataDir, cacheDir string) *StateStore {
@@ -77,12 +77,11 @@ func NewStateStore(dataDir, cacheDir string) *StateStore {
 	_ = os.MkdirAll(cacheDir, 0755)
 
 	st := &StateStore{
-		dataDir:      dataDir,
-		booksDir:     booksDir,
-		coversDir:    coversDir,
-		cacheDir:     cacheDir,
-		statePath:    filepath.Join(dataDir, "state.json"),
-		libCachePath: filepath.Join(dataDir, "library_cache.json"),
+		dataDir:   dataDir,
+		booksDir:  booksDir,
+		coversDir: coversDir,
+		cacheDir:  cacheDir,
+		statePath: filepath.Join(dataDir, "state.json"),
 		state: StateFile{
 			Books:    map[string]*LocalBook{},
 			Progress: map[string]*LocalProgress{},
@@ -128,8 +127,8 @@ func (s *StateStore) BookFilePath(bookID, fileID int, format string) string {
 	return filepath.Join(s.booksDir, fmt.Sprintf("%d_%d.%s", bookID, fileID, format))
 }
 
-func (s *StateStore) CoverFilePath(bookID int) string {
-	return filepath.Join(s.coversDir, fmt.Sprintf("%d.jpg", bookID))
+func (s *StateStore) CoverFilePath(scope string, bookID int) string {
+	return filepath.Join(s.coversDir, scope, fmt.Sprintf("%d.jpg", bookID))
 }
 
 func (s *StateStore) GetLocalBook(fileID int) (*LocalBook, bool) {
@@ -143,11 +142,11 @@ func (s *StateStore) GetLocalBook(fileID int) (*LocalBook, bool) {
 	return &cp, true
 }
 
-func (s *StateStore) GetLocalBookByBookID(bookID int) (*LocalBook, bool) {
+func (s *StateStore) GetLocalBookByBookID(scope string, bookID int) (*LocalBook, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, b := range s.state.Books {
-		if b.BookID == bookID {
+		if b.BookID == bookID && b.ProgressScope == scope {
 			cp := *b
 			return &cp, true
 		}
@@ -379,16 +378,38 @@ func (s *StateStore) GetDownloadStatus(fileID int) (*DownloadStatus, bool) {
 	return &cp, true
 }
 
-func (s *StateStore) SaveLibraryCache(raw []byte) {
-	_ = os.MkdirAll(filepath.Dir(s.libCachePath), 0755)
-	tmp := s.libCachePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0644); err == nil {
-		_ = os.Rename(tmp, s.libCachePath)
+// Home responses can contain private reading history. Never use a shared
+// fallback for credentials whose server/user identity has not been verified.
+func (s *StateStore) SaveLibraryCache(scope string, page *BooksPage) {
+	if scope == "" {
+		return
 	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	_ = atomicWriteJSON(filepath.Join(s.dataDir, "library_cache-"+scope+".json"), page)
 }
 
-func (s *StateStore) LoadLibraryCache() ([]byte, error) {
-	return os.ReadFile(s.libCachePath)
+func (s *StateStore) LoadLibraryCache(scope string) *BooksPage {
+	if scope == "" {
+		return nil
+	}
+	var page BooksPage
+	raw, err := os.ReadFile(filepath.Join(s.dataDir, "library_cache-"+scope+".json"))
+	if err != nil || json.Unmarshal(raw, &page) != nil {
+		return nil
+	}
+	return &page
+}
+
+func (s *StateStore) catalogBooks(scope string) []*LocalBook {
+	books := s.ListLocalBooks()
+	visible := books[:0]
+	for _, book := range books {
+		if book.ProgressScope == scope || book.ProgressScope == "" {
+			visible = append(visible, book)
+		}
+	}
+	return visible
 }
 
 func (s *StateStore) ClearEphemeralCache() error {

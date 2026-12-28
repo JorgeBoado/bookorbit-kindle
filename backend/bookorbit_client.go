@@ -602,8 +602,7 @@ func (c *BookOrbitClient) PutReadingProgress(writes []ReadingProgressWrite) (*Re
 	return &resp, nil
 }
 
-func (c *BookOrbitClient) FetchCoverBytes(bookID int) ([]byte, string, error) {
-	cfg := c.cfgStore.Get()
+func (c *BookOrbitClient) FetchCoverBytes(cfg Config, bookID int) ([]byte, string, error) {
 	if cfg.ServerURL == "" {
 		return nil, "", errors.New("serverUrl no configurado")
 	}
@@ -814,7 +813,7 @@ func (c *BookOrbitClient) DownloadFile(cfg Config, fileID int, destPath string, 
 }
 
 // PickReadableFile chooses the best EPUB or PDF file from a BookCard's files list.
-func PickReadableFile(files []BookFileRef) *BookFileRef {
+func PickReadableFile(files []BookFileRef, format string) *BookFileRef {
 	var bestEPUB, bestPDF *BookFileRef
 	for i := range files {
 		f := &files[i]
@@ -832,7 +831,7 @@ func PickReadableFile(files []BookFileRef) *BookFileRef {
 			}
 		}
 	}
-	if bestEPUB != nil {
+	if format == "epub" || format != "pdf" && bestEPUB != nil {
 		return bestEPUB
 	}
 	return bestPDF

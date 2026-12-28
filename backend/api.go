@@ -30,6 +30,7 @@ type Server struct {
 }
 
 type EnrichedBook struct {
+	Scope            string        `json:"scope,omitempty"`
 	Genres           []string      `json:"genres,omitempty"`
 	LocalOnly        bool          `json:"localOnly,omitempty"`
 	CanAdoptProgress bool          `json:"canAdoptProgress,omitempty"`
@@ -63,8 +64,9 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"error": msg})
 }
 
-func (s *Server) enrichCard(card BookCard) EnrichedBook {
+func (s *Server) enrichCard(card BookCard, scope, filter string) EnrichedBook {
 	eb := EnrichedBook{
+		Scope:       scope,
 		ID:          card.ID,
 		Genres:      card.Genres,
 		Title:       card.Title,
@@ -85,7 +87,7 @@ func (s *Server) enrichCard(card BookCard) EnrichedBook {
 		eb.Progress = *card.ReadingProgress
 	}
 
-	if f := PickReadableFile(card.Files); f != nil {
+	if f := PickReadableFile(card.Files, filter); f != nil {
 		eb.FileID = f.ID
 		eb.Format = strings.ToLower(strings.TrimSpace(f.Format))
 		if eb.Format == "kepub" {
@@ -97,9 +99,8 @@ func (s *Server) enrichCard(card BookCard) EnrichedBook {
 		eb.Supported = (eb.Format == "epub" || eb.Format == "pdf")
 	}
 
-	scope := s.cfg.Get().progressScope()
 	if eb.FileID > 0 {
-		if lb, ok := s.state.GetLocalBook(eb.FileID); ok && scope != "" && lb.ProgressScope == scope {
+		if lb, ok := s.state.GetLocalBook(eb.FileID); ok && scope != "" && lb.ProgressScope == scope && lb.BookID == eb.ID {
 			eb.Downloaded = true
 		}
 		if lp, ok := s.state.GetScopedProgress(scope, eb.FileID); ok && scope != "" {
@@ -114,7 +115,7 @@ func (s *Server) enrichCard(card BookCard) EnrichedBook {
 			}
 			eb.Page = lp.Page
 		}
-	} else if lb, ok := s.state.GetLocalBookByBookID(card.ID); ok && scope != "" && lb.ProgressScope == scope {
+	} else if lb, ok := s.state.GetLocalBookByBookID(scope, card.ID); ok && scope != "" && len(card.Files) == 0 {
 		eb.FileID = lb.FileID
 		eb.Format = lb.Format
 		eb.SizeBytes = lb.SizeBytes
@@ -131,6 +132,7 @@ func (s *Server) enrichCard(card BookCard) EnrichedBook {
 
 func (s *Server) localBookToEnriched(lb *LocalBook) EnrichedBook {
 	eb := EnrichedBook{
+		Scope:       lb.ProgressScope,
 		ID:          lb.BookID,
 		Title:       lb.Title,
 		Authors:     lb.Authors,
@@ -372,23 +374,17 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	// Opportunistically flush pending dirty sync items if any
 	go s.flushDirtyProgress()
 
+	cfg := s.cfg.Get()
+	scope := cfg.progressScope()
 	online := true
 	var errMsg string
 	page, err := s.client.QueryBooks("", "lastReadAt", "desc", 0, 12, 0, 0, "")
 	if err != nil {
 		online = false
 		errMsg = err.Error()
-		// Fallback to cached library
-		if raw, cerr := s.state.LoadLibraryCache(); cerr == nil {
-			var cached BooksPage
-			if json.Unmarshal(raw, &cached) == nil {
-				page = &cached
-			}
-		}
-	} else {
-		if raw, merr := json.Marshal(page); merr == nil {
-			s.state.SaveLibraryCache(raw)
-		}
+		page = s.state.LoadLibraryCache(scope)
+	} else if s.cfg.Get().sameAuthSession(cfg) {
+		s.state.SaveLibraryCache(scope, page)
 	}
 
 	var libs []LibraryItem
@@ -398,13 +394,17 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !s.cfg.Get().sameAuthSession(cfg) {
+		writeErr(w, 409, "Cambió la cuenta")
+		return
+	}
 	var continueReading []EnrichedBook
 	var recent []EnrichedBook
 	seenContinue := map[int]bool{}
 	totalBooks := 0
 
 	// 1. Always surface recently opened local Kindle books first so resuming is 1 tap away!
-	locals := s.state.ListLocalBooks()
+	locals := s.state.catalogBooks(scope)
 	sort.Slice(locals, func(i, j int) bool {
 		ti, tj := locals[i].LastOpenedAt, locals[j].LastOpenedAt
 		if ti.IsZero() {
@@ -420,7 +420,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	if page != nil {
 		totalBooks = page.Total
 		for _, card := range page.Items {
-			eb := s.enrichCard(card)
+			eb := s.enrichCard(card, scope, "")
 			if !eb.Supported {
 				continue
 			}
@@ -437,7 +437,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		eb := s.localBookToEnriched(lb)
-		if sb, ok := serverByID[lb.BookID]; ok {
+		if sb, ok := serverByID[lb.BookID]; ok && !eb.LocalOnly && sb.FileID == lb.FileID {
 			eb.ReadStatus = sb.ReadStatus
 			if !eb.DirtySync && sb.Progress > eb.Progress {
 				eb.Progress = sb.Progress
@@ -455,7 +455,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	// 2. Add online books currently reading / with any progress (not marked read)
 	if page != nil {
 		for _, card := range page.Items {
-			eb := s.enrichCard(card)
+			eb := s.enrichCard(card, scope, "")
 			if !eb.Supported || seenContinue[eb.ID] {
 				continue
 			}
@@ -468,7 +468,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		// 3. Fallback: if no active unfinished books, still surface the most recently read book
 		if len(continueReading) == 0 {
 			for _, card := range page.Items {
-				eb := s.enrichCard(card)
+				eb := s.enrichCard(card, scope, "")
 				if !eb.Supported || seenContinue[eb.ID] {
 					continue
 				}
@@ -498,7 +498,7 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if online {
-		go PrefetchCovers(s.client, s.state, append(append([]EnrichedBook{}, continueReading...), recent...))
+		go PrefetchCovers(s.client, s.state, cfg, append(append([]EnrichedBook{}, continueReading...), recent...))
 	}
 
 	writeJSON(w, 200, map[string]any{
@@ -510,6 +510,30 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		"totalBooks":      totalBooks,
 		"downloadsCount":  len(locals),
 		"pendingSync":     len(s.state.DirtyProgressList(s.cfg.Get().progressScope())),
+	})
+}
+
+func sortLocalBooks(books []*LocalBook, field, direction string) {
+	sort.Slice(books, func(i, j int) bool {
+		a, b := books[i], books[j]
+		if direction == "desc" {
+			a, b = b, a
+		}
+		var cmp int
+		switch field {
+		case "title":
+			cmp = strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
+		case "author":
+			cmp = strings.Compare(strings.ToLower(strings.Join(a.Authors, " ")), strings.ToLower(strings.Join(b.Authors, " ")))
+		case "lastReadAt":
+			cmp = a.LastOpenedAt.Compare(b.LastOpenedAt)
+		default:
+			cmp = a.DownloadedAt.Compare(b.DownloadedAt)
+		}
+		if cmp == 0 {
+			return a.FileID < b.FileID
+		}
+		return cmp < 0
 	})
 }
 
@@ -532,30 +556,43 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		sortDir = "desc"
 	}
 
+	cfg := s.cfg.Get()
+	scope := cfg.progressScope()
+	if pageNum < 0 {
+		pageNum = 0
+	}
 	res, err := s.client.QueryBooks(q, sortField, sortDir, pageNum, size, libID, collID, formatFilter)
+	if !s.cfg.Get().sameAuthSession(cfg) {
+		writeErr(w, 409, "Cambió la cuenta")
+		return
+	}
 	if err != nil {
 		// Offline fallback: filter local downloads
-		locals := s.state.ListLocalBooks()
+		locals := s.state.catalogBooks(scope)
 		qLower := strings.ToLower(strings.TrimSpace(q))
-		var items []EnrichedBook
+		sortLocalBooks(locals, sortField, sortDir)
+		items := make([]EnrichedBook, 0, len(locals))
 		for _, lb := range locals {
 			if formatFilter != "" && lb.Format != formatFilter {
 				continue
 			}
 			if qLower != "" {
-				hay := strings.ToLower(lb.Title + " " + strings.Join(lb.Authors, " "))
+				hay := strings.ToLower(lb.Title + " " + strings.Join(lb.Authors, " ") + " " + lb.SeriesName)
 				if !strings.Contains(hay, qLower) {
 					continue
 				}
 			}
 			items = append(items, s.localBookToEnriched(lb))
 		}
+		total := len(items)
+		pageNum = min(pageNum, max(total-1, 0)/size)
+		start := pageNum * size
 		writeJSON(w, 200, map[string]any{
 			"online": false,
 			"error":  err.Error(),
-			"items":  items,
-			"total":  len(items),
-			"page":   0,
+			"items":  items[start:min(start+size, total)],
+			"total":  total,
+			"page":   pageNum,
 			"size":   size,
 		})
 		return
@@ -563,7 +600,7 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]EnrichedBook, 0, len(res.Items))
 	for _, card := range res.Items {
-		eb := s.enrichCard(card)
+		eb := s.enrichCard(card, scope, formatFilter)
 		if !eb.Supported {
 			continue
 		}
@@ -572,7 +609,7 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, eb)
 	}
-	go PrefetchCovers(s.client, s.state, items)
+	go PrefetchCovers(s.client, s.state, cfg, items)
 	writeJSON(w, 200, map[string]any{
 		"online": true,
 		"items":  items,
@@ -611,9 +648,15 @@ func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBookDetail(w http.ResponseWriter, r *http.Request, bookID int) {
+	cfg := s.cfg.Get()
+	scope := cfg.progressScope()
 	detail, err := s.client.GetBookDetail(bookID)
+	if !s.cfg.Get().sameAuthSession(cfg) {
+		writeErr(w, 409, "Cambió la cuenta")
+		return
+	}
 	if err != nil {
-		if lb, ok := s.state.GetLocalBookByBookID(bookID); ok {
+		if lb, ok := s.state.GetLocalBookByBookID(scope, bookID); ok {
 			writeJSON(w, 200, map[string]any{
 				"online": false,
 				"book":   s.localBookToEnriched(lb),
@@ -627,7 +670,7 @@ func (s *Server) handleBookDetail(w http.ResponseWriter, r *http.Request, bookID
 	raw, _ := json.Marshal(detail)
 	var card BookCard
 	_ = json.Unmarshal(raw, &card)
-	eb := s.enrichCard(card)
+	eb := s.enrichCard(card, scope, "")
 	if desc, ok := detail["description"].(string); ok {
 		eb.Description = desc
 	}
@@ -644,6 +687,7 @@ func (s *Server) handleSetBookStatus(w http.ResponseWriter, r *http.Request, boo
 	}
 	var req struct {
 		Status string `json:"status"`
+		Scope  string `json:"scope"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "JSON inválido")
@@ -656,6 +700,12 @@ func (s *Server) handleSetBookStatus(w http.ResponseWriter, r *http.Request, boo
 		writeErr(w, 400, "estado no válido")
 		return
 	}
+	s.syncWriteMu.Lock()
+	defer s.syncWriteMu.Unlock()
+	if req.Scope != "" && req.Scope != s.cfg.Get().progressScope() {
+		writeErr(w, 409, "Cambió la cuenta")
+		return
+	}
 	res, err := s.client.SetBookStatus(bookID, st)
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -665,24 +715,45 @@ func (s *Server) handleSetBookStatus(w http.ResponseWriter, r *http.Request, boo
 }
 
 func (s *Server) handleCover(w http.ResponseWriter, r *http.Request, bookID int) {
-	coverPath := s.state.CoverFilePath(bookID)
-	if b, err := os.ReadFile(coverPath); err == nil && len(b) > 0 {
-		w.Header().Set("Content-Type", "image/jpeg")
-		w.Header().Set("Cache-Control", "public, max-age=86400")
-		w.WriteHeader(200)
-		_, _ = w.Write(b)
+	cfg := s.cfg.Get()
+	scope := cfg.progressScope()
+	localOnly := false
+	if fileID, err := strconv.Atoi(r.URL.Query().Get("local")); err == nil {
+		book, ok := s.state.GetLocalBook(fileID)
+		if !ok || book.BookID != bookID {
+			http.NotFound(w, r)
+			return
+		}
+		scope = book.ProgressScope
+		localOnly = true
+	}
+	if requested := r.URL.Query().Get("scope"); requested != "" && scope != requested {
+		http.NotFound(w, r)
 		return
 	}
-
-	raw, _, err := s.client.FetchCoverBytes(bookID)
+	coverPath := s.state.CoverFilePath(scope, bookID)
+	if scope != "" || localOnly {
+		if b, err := os.ReadFile(coverPath); err == nil && len(b) > 0 {
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Header().Set("Cache-Control", "private, no-store")
+			w.WriteHeader(200)
+			_, _ = w.Write(b)
+			return
+		}
+	}
+	if localOnly {
+		http.NotFound(w, r)
+		return
+	}
+	raw, _, err := s.client.FetchCoverBytes(cfg, bookID)
 	if err != nil || len(raw) == 0 {
 		http.NotFound(w, r)
 		return
 	}
 	opt := OptimizeCoverForEInk(raw)
-	_ = s.state.SaveCover(bookID, opt)
+	_ = s.state.SaveCover(scope, bookID, opt)
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(200)
 	_, _ = w.Write(opt)
 }
@@ -776,9 +847,9 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 		}
 		// Never attach a different account's cover after an account switch.
 		if req.HasCover && scope != "" && s.cfg.Get().progressScope() == scope {
-			if _, cerr := os.Stat(s.state.CoverFilePath(req.BookID)); cerr != nil {
-				if raw, _, ferr := s.client.FetchCoverBytes(req.BookID); ferr == nil && len(raw) > 0 {
-					_ = s.state.SaveCover(req.BookID, OptimizeCoverForEInk(raw))
+			if _, cerr := os.Stat(s.state.CoverFilePath(scope, req.BookID)); cerr != nil {
+				if raw, _, ferr := s.client.FetchCoverBytes(cfg, req.BookID); ferr == nil && len(raw) > 0 {
+					_ = s.state.SaveCover(scope, req.BookID, OptimizeCoverForEInk(raw))
 				}
 			}
 		}

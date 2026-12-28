@@ -13,7 +13,7 @@ import (
 
 var coverPrefetchSem = make(chan struct{}, 3)
 var coverInFlightMu sync.Mutex
-var coverInFlight = map[int]bool{}
+var coverInFlight = map[string]bool{}
 
 // OptimizeCoverForEInk converts a cover image into a crisp, tiny grayscale JPEG (max 180px wide, Q72)
 // (~6-10 KB) for near-instant decoding and zero stutter on Kindle e-ink displays.
@@ -56,8 +56,13 @@ func OptimizeCoverForEInk(raw []byte) []byte {
 	return out.Bytes()
 }
 
-func (s *StateStore) SaveCover(bookID int, data []byte) error {
-	p := s.CoverFilePath(bookID)
+func (s *StateStore) SaveCover(scope string, bookID int, data []byte) error {
+	if scope == "" {
+		return nil
+	}
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	p := s.CoverFilePath(scope, bookID)
 	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
 		return err
 	}
@@ -68,21 +73,26 @@ func (s *StateStore) SaveCover(bookID int, data []byte) error {
 	return os.Rename(tmp, p)
 }
 
-func PrefetchCovers(client *BookOrbitClient, state *StateStore, books []EnrichedBook) {
+func PrefetchCovers(client *BookOrbitClient, state *StateStore, cfg Config, books []EnrichedBook) {
+	scope := cfg.progressScope()
+	if scope == "" {
+		return
+	}
 	for _, b := range books {
-		if !b.HasCover || b.ID <= 0 {
+		if !b.HasCover || b.ID <= 0 || b.LocalOnly {
 			continue
 		}
-		if _, err := os.Stat(state.CoverFilePath(b.ID)); err == nil {
+		if _, err := os.Stat(state.CoverFilePath(scope, b.ID)); err == nil {
 			continue
 		}
 		bookID := b.ID
+		key := state.CoverFilePath(scope, b.ID)
 		coverInFlightMu.Lock()
-		if coverInFlight[bookID] {
+		if coverInFlight[key] {
 			coverInFlightMu.Unlock()
 			continue
 		}
-		coverInFlight[bookID] = true
+		coverInFlight[key] = true
 		coverInFlightMu.Unlock()
 
 		go func(id int) {
@@ -90,14 +100,17 @@ func PrefetchCovers(client *BookOrbitClient, state *StateStore, books []Enriched
 			defer func() {
 				<-coverPrefetchSem
 				coverInFlightMu.Lock()
-				delete(coverInFlight, id)
+				delete(coverInFlight, key)
 				coverInFlightMu.Unlock()
 			}()
-			if _, err := os.Stat(state.CoverFilePath(id)); err == nil {
+			if _, err := os.Stat(state.CoverFilePath(scope, id)); err == nil {
 				return
 			}
-			if raw, _, err := client.FetchCoverBytes(id); err == nil && len(raw) > 0 {
-				_ = state.SaveCover(id, OptimizeCoverForEInk(raw))
+			if !client.cfgStore.Get().sameAuthSession(cfg) {
+				return
+			}
+			if raw, _, err := client.FetchCoverBytes(cfg, id); err == nil && len(raw) > 0 {
+				_ = state.SaveCover(scope, id, OptimizeCoverForEInk(raw))
 			}
 		}(bookID)
 	}
