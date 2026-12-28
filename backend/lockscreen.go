@@ -103,18 +103,14 @@ func (lm *LockscreenManager) requestCover(cfg Config, bookID int, title string, 
 	lm.mu.Unlock()
 
 	update := func() error {
-		raw, err := lm.client.FetchFullCoverBytes(cfg, bookID)
-		if err != nil || len(raw) == 0 {
+		rendered, err := lm.client.fetchCover(cfg, bookID, true)
+		if err != nil || len(rendered) == 0 {
 			return errors.New("no se pudo descargar la portada")
 		}
 		lm.mu.Lock()
 		defer lm.mu.Unlock()
 		if request != lm.serial || !lm.cfgStore.Get().sameAuthSession(cfg) {
 			return errStaleCover
-		}
-		rendered, err := renderLockscreenPNG(raw, 1080, 1440)
-		if err != nil {
-			return fmt.Errorf("error procesando portada: %w", err)
 		}
 		old, err := os.ReadFile(lm.coverPath)
 		if err != nil && !os.IsNotExist(err) {

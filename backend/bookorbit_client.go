@@ -661,84 +661,75 @@ func (c *BookOrbitClient) PutReadingProgress(writes []ReadingProgressWrite) (*Re
 	return &resp, nil
 }
 
-func (c *BookOrbitClient) FetchCoverBytes(cfg Config, bookID int) ([]byte, string, error) {
-	if cfg.ServerURL == "" {
-		return nil, "", errors.New("serverUrl no configurado")
-	}
-	tryPath := func(p string) ([]byte, string, int, string, error) {
-		req, err := http.NewRequest("GET", cfg.ServerURL+p, nil)
-		if err != nil {
-			return nil, "", 0, "", err
-		}
-		usedToken := cfg.AccessToken
-		if err := applyAuth(req, cfg); err != nil {
-			return nil, "", 0, "", err
-		}
-		resp, err := c.http.Do(req)
-		if err != nil {
-			return nil, "", 0, "", err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return nil, "", resp.StatusCode, usedToken, fmt.Errorf("HTTP %d", resp.StatusCode)
-		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, 8*1024*1024))
-		return b, resp.Header.Get("Content-Type"), 200, usedToken, err
-	}
-
-	b, ct, code, usedToken, err := tryPath(fmt.Sprintf("/api/v1/books/%d/thumbnail", bookID))
-	if code == 401 {
-		cfg.AccessToken = usedToken
-		if fresh, refreshErr := c.tryRefreshToken(cfg); refreshErr == nil {
-			cfg = fresh
-			b, ct, code, _, err = tryPath(fmt.Sprintf("/api/v1/books/%d/thumbnail", bookID))
-		}
-	}
-	if err == nil && len(b) > 0 {
-		return b, ct, nil
-	}
-	b, ct, _, _, err = tryPath(fmt.Sprintf("/api/v1/books/%d/cover", bookID))
-	return b, ct, err
-}
-
-func (c *BookOrbitClient) FetchFullCoverBytes(cfg Config, bookID int) ([]byte, error) {
+// A reverse proxy can return a login page with status 200. Only use the
+// response after decoding it, and try the other size for missing/broken images.
+func (c *BookOrbitClient) fetchCover(cfg Config, bookID int, full bool) ([]byte, error) {
 	if cfg.ServerURL == "" {
 		return nil, errors.New("serverUrl no configurado")
 	}
-	tryPath := func(p string) ([]byte, int, string, error) {
-		req, err := http.NewRequest("GET", cfg.ServerURL+p, nil)
+	variants := []string{"thumbnail", "cover"}
+	if full {
+		variants[0], variants[1] = variants[1], variants[0]
+	}
+	refreshed := false
+	var lastErr error
+	for _, variant := range variants {
+		url := fmt.Sprintf("%s/api/v1/books/%d/%s", cfg.ServerURL, bookID, variant)
+		fetch := func() (*http.Response, error) {
+			req, err := http.NewRequest(http.MethodGet, url, nil)
+			if err != nil {
+				return nil, err
+			}
+			if err := applyAuth(req, cfg); err != nil {
+				return nil, err
+			}
+			return c.http.Do(req)
+		}
+		resp, err := fetch()
 		if err != nil {
-			return nil, 0, "", err
+			return nil, err
 		}
-		usedToken := cfg.AccessToken
-		if err := applyAuth(req, cfg); err != nil {
-			return nil, 0, "", err
+		if resp.StatusCode == http.StatusUnauthorized && !refreshed {
+			resp.Body.Close()
+			cfg, err = c.tryRefreshToken(cfg)
+			if err != nil {
+				return nil, err
+			}
+			refreshed = true
+			resp, err = fetch()
+			if err != nil {
+				return nil, err
+			}
 		}
-		resp, err := c.http.Do(req)
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusUnsupportedMediaType {
+				continue
+			}
+			return nil, lastErr
+		}
+		limit := int64(8 << 20)
+		if variant == "cover" {
+			limit = 12 << 20
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		resp.Body.Close()
 		if err != nil {
-			return nil, 0, "", err
+			lastErr = err
+			continue
 		}
-		defer resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return nil, resp.StatusCode, usedToken, fmt.Errorf("HTTP %d", resp.StatusCode)
+		if int64(len(raw)) > limit {
+			lastErr = errors.New("portada demasiado grande")
+			continue
 		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, 12*1024*1024))
-		return b, 200, usedToken, err
-	}
-
-	b, code, usedToken, err := tryPath(fmt.Sprintf("/api/v1/books/%d/cover", bookID))
-	if code == 401 {
-		cfg.AccessToken = usedToken
-		if fresh, refreshErr := c.tryRefreshToken(cfg); refreshErr == nil {
-			cfg = fresh
-			b, code, _, err = tryPath(fmt.Sprintf("/api/v1/books/%d/cover", bookID))
+		encoded, err := renderCover(raw, full)
+		if err == nil {
+			return encoded, nil
 		}
+		lastErr = err
 	}
-	if err == nil && len(b) > 0 {
-		return b, nil
-	}
-	b, _, _, err = tryPath(fmt.Sprintf("/api/v1/books/%d/thumbnail", bookID))
-	return b, err
+	return nil, lastErr
 }
 
 func (c *BookOrbitClient) openDownload(cfg Config, fileID int) (*http.Response, error) {

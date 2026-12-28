@@ -8,6 +8,7 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,7 +16,14 @@ import (
 
 var coverPrefetchSem = make(chan struct{}, 3)
 var coverInFlightMu sync.Mutex
-var coverInFlight = map[string]bool{}
+
+type coverRequest struct {
+	done chan struct{}
+	data []byte
+}
+
+var coverInFlight = map[string]*coverRequest{}
+var coverDecodeMu sync.Mutex
 
 // Bound decoded memory on old Kindles, especially during parallel prefetch.
 func decodeCover(raw []byte) (image.Image, error) {
@@ -23,7 +31,7 @@ func decodeCover(raw []byte) (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	if config.Width <= 0 || config.Height <= 0 || config.Width > 12000000/config.Height {
+	if config.Width <= 0 || config.Height <= 0 || config.Width > 16384 || config.Height > 16384 || config.Width > 12000000/config.Height {
 		return nil, errors.New("portada demasiado grande para el Kindle")
 	}
 	img, _, err := image.Decode(bytes.NewReader(raw))
@@ -36,26 +44,28 @@ func paperGray(c color.Color) color.Gray {
 	return color.Gray{Y: uint8(((299*r+587*g+114*b)/1000 + 0xffff - a) >> 8)}
 }
 
-// OptimizeCoverForEInk converts compatible covers to small grayscale JPEGs.
-func OptimizeCoverForEInk(raw []byte) []byte {
+// Keep only one expanded full-size cover in memory at a time, even while
+// a screen of thumbnails is being fetched and the Kindle locks.
+func renderCover(raw []byte, full bool) ([]byte, error) {
+	coverDecodeMu.Lock()
+	defer coverDecodeMu.Unlock()
+	if full {
+		return renderLockscreenPNG(raw, 1080, 1440)
+	}
 	img, err := decodeCover(raw)
 	if err != nil {
-		return raw
+		return nil, err
 	}
 	b := img.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
-	if srcW <= 0 || srcH <= 0 {
-		return raw
-	}
-
 	dstW, dstH := srcW, srcH
-	const maxW = 280
-	if srcW > maxW {
-		dstW = maxW
-		dstH = srcH * maxW / srcW
-		if dstH < 1 {
-			dstH = 1
-		}
+	if dstW > 280 {
+		dstW = 280
+		dstH = max(1, srcH*dstW/srcW)
+	}
+	if dstH > 420 {
+		dstH = 420
+		dstW = max(1, srcW*dstH/srcH)
 	}
 
 	dst := image.NewGray(image.Rect(0, 0, dstW, dstH))
@@ -69,14 +79,36 @@ func OptimizeCoverForEInk(raw []byte) []byte {
 
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: 72}); err != nil {
-		return raw
+		return nil, err
 	}
-	return out.Bytes()
+	return out.Bytes(), nil
+}
+
+// Old installations could cache arbitrary error pages or truncated downloads.
+func readCachedCover(path string) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(data) > limit || !bytes.HasSuffix(data, []byte{0xff, 0xd9}) {
+		return nil
+	}
+	config, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil || config.Width <= 0 || config.Height <= 0 || config.Width > 280 || config.Height > 1024 {
+		return nil
+	}
+	return data
 }
 
 func (s *StateStore) SaveCover(scope string, bookID int, data []byte) error {
 	if scope == "" {
 		return nil
+	}
+	if len(data) == 0 {
+		return errors.New("portada vacía")
 	}
 	s.cacheMu.Lock()
 	defer s.cacheMu.Unlock()
@@ -91,45 +123,57 @@ func (s *StateStore) SaveCover(scope string, bookID int, data []byte) error {
 	return os.Rename(tmp, p)
 }
 
-func PrefetchCovers(client *BookOrbitClient, state *StateStore, cfg Config, books []EnrichedBook) {
+// Share the in-flight thumbnail between prefetch, download and the visible
+// card. The account is part of the key, including during a token rotation.
+func (s *StateStore) thumbnail(client *BookOrbitClient, cfg Config, bookID int) []byte {
 	scope := cfg.progressScope()
 	if scope == "" {
+		return nil
+	}
+	key := s.CoverFilePath(scope, bookID)
+	coverInFlightMu.Lock()
+	if pending := coverInFlight[key]; pending != nil {
+		coverInFlightMu.Unlock()
+		<-pending.done
+		return pending.data
+	}
+	current := &coverRequest{done: make(chan struct{})}
+	coverInFlight[key] = current
+	coverInFlightMu.Unlock()
+	defer func() {
+		coverInFlightMu.Lock()
+		delete(coverInFlight, key)
+		close(current.done)
+		coverInFlightMu.Unlock()
+	}()
+	if data := readCachedCover(key); len(data) > 0 {
+		current.data = data
+		return data
+	}
+	coverPrefetchSem <- struct{}{}
+	defer func() { <-coverPrefetchSem }()
+	if !client.cfgStore.Get().sameAuthSession(cfg) {
+		return nil
+	}
+	data, err := client.fetchCover(cfg, bookID, false)
+	if err != nil || !client.cfgStore.Get().sameAuthSession(cfg) {
+		return nil
+	}
+	_ = s.SaveCover(scope, bookID, data)
+	current.data = data
+	return data
+}
+
+func PrefetchCovers(client *BookOrbitClient, state *StateStore, cfg Config, books []EnrichedBook) {
+	if cfg.progressScope() == "" {
 		return
 	}
+	seen := map[int]bool{}
 	for _, b := range books {
-		if !b.HasCover || b.ID <= 0 || b.LocalOnly {
+		if !b.HasCover || b.ID <= 0 || b.LocalOnly || seen[b.ID] {
 			continue
 		}
-		if _, err := os.Stat(state.CoverFilePath(scope, b.ID)); err == nil {
-			continue
-		}
-		bookID := b.ID
-		key := state.CoverFilePath(scope, b.ID)
-		coverInFlightMu.Lock()
-		if coverInFlight[key] {
-			coverInFlightMu.Unlock()
-			continue
-		}
-		coverInFlight[key] = true
-		coverInFlightMu.Unlock()
-
-		go func(id int) {
-			coverPrefetchSem <- struct{}{}
-			defer func() {
-				<-coverPrefetchSem
-				coverInFlightMu.Lock()
-				delete(coverInFlight, key)
-				coverInFlightMu.Unlock()
-			}()
-			if _, err := os.Stat(state.CoverFilePath(scope, id)); err == nil {
-				return
-			}
-			if !client.cfgStore.Get().sameAuthSession(cfg) {
-				return
-			}
-			if raw, _, err := client.FetchCoverBytes(cfg, id); err == nil && len(raw) > 0 {
-				_ = state.SaveCover(scope, id, OptimizeCoverForEInk(raw))
-			}
-		}(bookID)
+		seen[b.ID] = true
+		go state.thumbnail(client, cfg, b.ID)
 	}
 }

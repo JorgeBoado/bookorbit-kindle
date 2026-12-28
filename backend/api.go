@@ -777,31 +777,22 @@ func (s *Server) handleCover(w http.ResponseWriter, r *http.Request, bookID int)
 		http.NotFound(w, r)
 		return
 	}
-	coverPath := s.state.CoverFilePath(scope, bookID)
-	if scope != "" || localOnly {
-		if b, err := os.ReadFile(coverPath); err == nil && len(b) > 0 {
-			w.Header().Set("Content-Type", "image/jpeg")
-			w.Header().Set("Cache-Control", "private, no-store")
-			w.WriteHeader(200)
-			_, _ = w.Write(b)
-			return
-		}
-	}
+	var cover []byte
 	if localOnly {
+		cover = readCachedCover(s.state.CoverFilePath(scope, bookID))
+	} else if scope == "" {
+		// USB-configured credentials may not have been verified yet.
+		cover, _ = s.client.fetchCover(cfg, bookID, false)
+	} else {
+		cover = s.state.thumbnail(s.client, cfg, bookID)
+	}
+	if len(cover) == 0 || (!localOnly && !s.cfg.Get().sameAuthSession(cfg)) {
 		http.NotFound(w, r)
 		return
 	}
-	raw, _, err := s.client.FetchCoverBytes(cfg, bookID)
-	if err != nil || len(raw) == 0 {
-		http.NotFound(w, r)
-		return
-	}
-	opt := OptimizeCoverForEInk(raw)
-	_ = s.state.SaveCover(scope, bookID, opt)
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "private, no-store")
-	w.WriteHeader(200)
-	_, _ = w.Write(opt)
+	_, _ = w.Write(cover)
 }
 
 func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
@@ -940,11 +931,7 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 		}
 		// Never attach a different account's cover after an account switch.
 		if req.HasCover && scope != "" && s.cfg.Get().progressScope() == scope {
-			if _, cerr := os.Stat(s.state.CoverFilePath(scope, req.BookID)); cerr != nil {
-				if raw, _, ferr := s.client.FetchCoverBytes(cfg, req.BookID); ferr == nil && len(raw) > 0 {
-					_ = s.state.SaveCover(scope, req.BookID, OptimizeCoverForEInk(raw))
-				}
-			}
+			s.state.thumbnail(s.client, cfg, req.BookID)
 		}
 	}()
 

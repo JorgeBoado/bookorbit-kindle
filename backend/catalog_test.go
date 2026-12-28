@@ -49,6 +49,11 @@ func TestMixedFormatUsesChosenEdition(t *testing.T) {
 }
 
 func TestHomeAndCoverFollowAccount(t *testing.T) {
+	raw := tinyCover(t)
+	expected, err := renderCover(raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Api-Key") != "bok_test" {
 			w.WriteHeader(401)
@@ -60,7 +65,7 @@ func TestHomeAndCoverFollowAccount(t *testing.T) {
 		case "/api/v1/libraries":
 			fmt.Fprint(w, "[]")
 		case "/api/v1/books/8/thumbnail":
-			fmt.Fprint(w, "original-cover")
+			w.Write(raw)
 		default:
 			w.WriteHeader(404)
 		}
@@ -71,7 +76,7 @@ func TestHomeAndCoverFollowAccount(t *testing.T) {
 		s.handleCover(w, httptest.NewRequest("GET", "/api/cover/8", nil), 8)
 		return w.Body.String()
 	}
-	if !strings.Contains(home(), "Original") || cover() != "original-cover" {
+	if !strings.Contains(home(), "Original") || cover() != string(expected) {
 		t.Fatal("failed to prime cache")
 	}
 	original := s.cfg.Get()
@@ -82,14 +87,14 @@ func TestHomeAndCoverFollowAccount(t *testing.T) {
 	if err := s.cfg.Save(second); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(home(), "Original") || cover() == "original-cover" {
+	if strings.Contains(home(), "Original") || cover() == string(expected) {
 		t.Fatal("cache crossed accounts")
 	}
 	original.AccessToken = ""
 	if err := s.cfg.Save(original); err != nil {
 		t.Fatal(err)
 	}
-	if cover() != "original-cover" {
+	if cover() != string(expected) {
 		t.Fatal("lost original cover")
 	}
 }
