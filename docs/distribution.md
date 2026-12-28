@@ -10,4 +10,10 @@ BookOrbit for Kindle's source is MIT. A ZIP can include separately licensed tool
 
 `build.sh` records the FBInk source revision and the Alpine package versions beside the binaries. The UI version is derived from its files so rebuilding identical UI does not force a Mesquite restart. Container tags, Alpine package repository snapshots and the compiler's environment are not all immutable, so the build is not yet a bit-for-bit reproducible release.
 
-Before sharing a ZIP, verify the full manifest and corresponding-source availability, publish the applicable notices and source alongside it, and publish its SHA-256. Run `python3 test_e2e.py` with the ARMv7 bundle and then validate launch, offline reading, suspend/resume and sync on the Oasis. GitHub CI only tests the daemon, cross-compilation, and the script and JavaScript syntax. A green check is not a hardware test or a release authorization.
+Before sharing a ZIP, verify the full manifest and corresponding-source availability, publish the applicable notices and source alongside it, and publish its SHA-256. Run `python3 test_e2e.py` with the ARMv7 bundle and then validate launch, offline reading, suspend/resume and sync on the Oasis. The GitHub workflow checks the Go daemon with the race detector, cross-compiles ARMv7, checks ES5 compatibility and exercises the reader in Chromium with synthetic data. It runs the USB installer and launcher tests and installs a generated update ZIP on a temporary filesystem. Use QEMU and a physical Kindle to cover the native tools, Mesquite, hardware buttons, lock screen and sleep cycle before publishing a release.
+
+## Testing an update locally
+
+Use `python3 kindle/package_update.py --output dist/bookorbit-kindle-pruebas-REV-armhf.zip` after building to label a test package separately. Substitute the client commit for `REV`. The ZIP contains the daemon, launcher, interface and font notices. It requires the complete base installation. It contains no configuration, books, progress or credentials.
+
+The USB installer stages and checks the files and saves the previous client under `bookorbit/.previous-*`. Manual ZIP extraction has no rollback step. Back up the device and merge directories during extraction. To revert, restore the previous program files while retaining the current books and reading state.

@@ -1,6 +1,6 @@
 # BookOrbit for Kindle
 
-A lightweight, native-feeling **BookOrbit** client and e-ink reader for jailbroken Amazon Kindles (`armhf` / firmware 5.16.3+, tested on Kindle Oasis 3 running 5.18.2).
+A **BookOrbit** client and e-ink reader for jailbroken Amazon Kindles running firmware 5.16.3+ on ARMv7. Earlier builds were tested on a Kindle Oasis 3 with firmware 5.18.2. See the [Kindle audit and device checklist](docs/auditoria-kindle-2026-12-28.md) for the scope of the latest tests.
 
 Designed as a clean, cover-first alternative to KOReader — inspired by BookOrbit's mobile app and built specifically for 300 PPI e-ink screens with **zero slow scrolling**, **two-way reading progress sync**, and **offline EPUB & PDF reading**.
 
@@ -35,7 +35,7 @@ Designed as a clean, cover-first alternative to KOReader — inspired by BookOrb
   - Supports **offline reading** with automatic sync queue flushing when Wi-Fi reconnects.
   - Supports both **Username / Password** (native JWT + automatic refresh token rotation) and **BookOrbit API Keys (`bok_...`)**.
 - **Self-Contained & Resilient:**
-  - Static ARMv7 Go daemon (`bookorbitd`) with embedded Mozilla root CA certificates (works with modern TLS / Cloudflare / Let's Encrypt regardless of Kindle firmware CA age).
+  - Static ARMv7 Go daemon (`bookorbitd`) with embedded root CA certificates. Check the Kindle clock and the certificate served by your host if HTTPS fails.
 
 ---
 
@@ -43,7 +43,7 @@ Designed as a clean, cover-first alternative to KOReader — inspired by BookOrb
 
 - A **jailbroken Kindle** running **firmware 5.16.3 or newer (`armhf` hardfloat)** with scriptlet & Mesquite support (e.g. WinterBreak / AdBreak + Hotfix).
 - A self-hosted **[BookOrbit](https://github.com/bookorbit/bookorbit)** server reachable from your Kindle over Wi-Fi.
-- To build from source: `podman` or `docker`, plus `python3`.
+- Building from source requires Git, Python 3 and Podman or Docker with support for ARMv7 containers.
 
 ---
 
@@ -53,7 +53,7 @@ Designed as a clean, cover-first alternative to KOReader — inspired by BookOrb
 
 1. Download **`bookorbit-kindle-v1.1.0-armhf.zip`** from the [full installation release](https://github.com/luisyr1/bookorbit-kindle/releases/tag/v1.1.0). For a clean installation, apply the latest update ZIP over this base before launching. The update ZIP alone does not include MuPDF or FBInk.
 2. Connect your Kindle to your computer via USB.
-3. Extract the ZIP **directly into the root folder of your Kindle** so that:
+3. Extract the full ZIP and then the update into the **root of the Kindle**. Check these two paths before ejecting.
    - `documents/BookOrbit.sh` goes inside your Kindle's existing `documents/` folder
    - `bookorbit/` is created at the root of your Kindle storage
 4. Safely eject your Kindle and tap **BookOrbit** in your Kindle library.
@@ -61,7 +61,7 @@ Designed as a clean, cover-first alternative to KOReader — inspired by BookOrb
    - **Username & Password**, or
    - **API Key (`bok_...`)** generated from BookOrbit *Settings → API Keys*.
 
-> **Upgrading:** Simply extract a newer release ZIP over the root of your Kindle and overwrite files — your `bookorbit/config.json`, downloaded books, and reading progress are never overwritten.
+> **Upgrading over USB** — Close BookOrbit and back up `bookorbit/` and `documents/BookOrbit.sh` first. Merge the update into the existing directories. Choosing to replace the entire `bookorbit` directory in a file manager can remove your data.
 
 *(Tip: You can also pre-fill `/mnt/us/bookorbit/config.json` over USB before ejecting to avoid typing long URLs or API keys on the Kindle keyboard.)*
 
@@ -91,11 +91,12 @@ cd bookorbit-kindle
 ## Guía rápida en español
 
 1. Necesitas un **Kindle con jailbreak** en firmware **5.16.3 o superior (`armhf`)** con soporte de *scriptlets* y Mesquite (por ejemplo AdBreak / WinterBreak + Hotfix).
-2. Descarga **`bookorbit-kindle-v1.1.0-armhf.zip`** desde la [versión completa](https://github.com/luisyr1/bookorbit-kindle/releases/tag/v1.1.0). Para una instalación nueva, extrae primero la versión completa y luego el [ZIP de actualización](https://github.com/luisyr1/bookorbit-kindle/releases/latest) en la misma raíz. El segundo ZIP requiere los componentes PDF y FBInk del primero.
-3. Conecta tu Kindle por USB y **descomprime el ZIP directamente en la raíz del Kindle** (para que queden `documents/BookOrbit.sh` y la carpeta `bookorbit/` en la raíz).
-4. Expulsa el Kindle de forma segura y abre **BookOrbit** directamente desde tu biblioteca. En el primer arranque introduce la URL de tu servidor BookOrbit e inicia sesión con tu usuario/contraseña o con una API Key (`bok_...`).
+2. Si el Kindle ya tiene una instalación completa, basta con el ZIP de actualización. Para instalar desde cero, descarga también [la base completa v1.1.0](https://github.com/luisyr1/bookorbit-kindle/releases/tag/v1.1.0), que contiene MuPDF y FBInk.
+3. Cierra BookOrbit, conecta el Kindle por USB y guarda una copia de `bookorbit/` y `documents/BookOrbit.sh` si existen. En un Kindle nuevo, extrae primero la base en la raíz. Después extrae el [ZIP de actualización](https://github.com/luisyr1/bookorbit-kindle/releases/latest) en la misma raíz. Combina las carpetas y sobrescribe solo los archivos coincidentes. Conserva la carpeta de datos.
+4. Expulsa el Kindle y abre **BookOrbit** desde la biblioteca. Introduce la URL base del servidor, por ejemplo `https://bookorbit.example.com`, y entra con usuario y contraseña o una API key.
+5. En la versión de desarrollo, **Ajustes → Cuenta y conexión → Comprobar conexión** verifica la cuenta que está guardada. Si faltan los datos de renovación, vuelve a iniciar sesión con **Editar conexión**. Si falla un cambio de cuenta, se mantiene la anterior. Evita compartir `config.json` y `session.js` del dispositivo.
 
-*(Para actualizar en el futuro, basta con volver a descomprimir el nuevo ZIP encima: tu `config.json`, libros descargados y progreso no se sobrescriben).*
+En **Offline**, abre la ficha para leer una copia sin Wi-Fi o retirarla con confirmación. Las posiciones y las marcas se conservan al quitar la copia. Las descargas de otra cuenta se pueden leer localmente y sus avances quedan separados. Para vincular una copia antigua sin propietario, usa **Vincular progreso** con Wi-Fi. Se compara el archivo completo antes de vincular la posición. Las marcas antiguas se mantienen en el dispositivo.
 
 ---
 
@@ -113,11 +114,23 @@ You can run and test the entire UI + backend locally in your desktop browser wit
 
 Then open `http://127.0.0.1:4242` in your browser (at `1264×1540` device emulation for Kindle Oasis 3 preview).
 
-To run the ARMv7 end-to-end test suite under `qemu-arm-static`:
+After `./build.sh`, run the following checks from the project root. They use synthetic books and temporary data. The browser tests need Chromium or Chrome, optionally selected with `CHROME_BIN`. ARM execution needs `qemu-arm-static` and an ARM handler for the bundled MuPDF tools.
 
 ```bash
+npm ci --ignore-scripts --no-audit
+node test_mesquite.js
+node test_epub_positions.js
+node test_reader_state.js
+node test_kindle_tools.js
+node test_browser.js
+node test_session.js
+BOOKORBIT_SESSION_ARM=1 node test_session.js
+python3 -m unittest -v test_install test_launcher
 python3 test_e2e.py
+(cd backend && go test -race ./... && go vet ./...)
 ```
+
+For an optional `file://` check on a Linux desktop with PyGObject, GTK 3 and WebKitGTK 4.1, run `python3 test_webkit.py`. Set `BOOKORBIT_DIST` to the root of a disposable extracted package to check that copy with either Python end-to-end test. See the [audit](docs/auditoria-kindle-2026-12-28.md) for the physical device checks.
 
 ---
 
