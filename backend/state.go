@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,6 +44,7 @@ type LocalProgress struct {
 }
 
 type DownloadStatus struct {
+	Scope      string `json:"-"`
 	BookID     int    `json:"bookId"`
 	FileID     int    `json:"fileId"`
 	Active     bool   `json:"active"`
@@ -58,6 +60,7 @@ type StateFile struct {
 }
 
 type StateStore struct {
+	loadErr   error
 	mu        sync.RWMutex
 	dataDir   string
 	booksDir  string
@@ -94,28 +97,41 @@ func NewStateStore(dataDir, cacheDir string) *StateStore {
 
 func (s *StateStore) load() {
 	b, err := os.ReadFile(s.statePath)
-	if err != nil {
+	if os.IsNotExist(err) {
 		return
 	}
-	var sf StateFile
-	if err := json.Unmarshal(b, &sf); err == nil {
-		if sf.Books == nil {
-			sf.Books = map[string]*LocalBook{}
-		}
-		if sf.Progress == nil {
-			sf.Progress = map[string]*LocalProgress{}
-		}
-		// Verify downloaded files still exist on disk
-		for k, bk := range sf.Books {
-			if _, err := os.Stat(bk.FilePath); err != nil {
-				delete(sf.Books, k)
-			}
-		}
-		s.state = sf
+	var sf *StateFile
+	if err != nil || json.Unmarshal(b, &sf) != nil || sf == nil {
+		s.loadErr = fmt.Errorf("no se pudo leer state.json, se conserva el original")
+		return
 	}
+	if sf.Books == nil {
+		sf.Books = map[string]*LocalBook{}
+	}
+	if sf.Progress == nil {
+		sf.Progress = map[string]*LocalProgress{}
+	}
+	for k, bk := range sf.Books {
+		if bk == nil {
+			delete(sf.Books, k)
+			continue
+		}
+		if _, err := os.Stat(bk.FilePath); os.IsNotExist(err) {
+			delete(sf.Books, k)
+		}
+	}
+	for k, p := range sf.Progress {
+		if p == nil {
+			delete(sf.Progress, k)
+		}
+	}
+	s.state = *sf
 }
 
 func (s *StateStore) saveLocked() error {
+	if s.loadErr != nil {
+		return s.loadErr
+	}
 	return atomicWriteJSON(s.statePath, s.state)
 }
 
@@ -189,22 +205,40 @@ func (s *StateStore) TouchBookOpened(fileID int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if b, ok := s.state.Books[keyFor(fileID)]; ok {
+		old := b.LastOpenedAt
 		b.LastOpenedAt = time.Now().UTC()
-		_ = s.saveLocked()
+		if s.saveLocked() != nil {
+			b.LastOpenedAt = old
+		}
 	}
 }
 
 func (s *StateStore) DeleteLocalBook(fileID int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	k := keyFor(fileID)
-	if b, ok := s.state.Books[k]; ok {
-		_ = os.Remove(b.FilePath)
-		delete(s.state.Books, k)
+	return s.deleteLocalBookLocked(fileID)
+}
+
+// Both manual removal and automatic cleanup must leave a readable copy if
+// committing state fails. Positions and marks are deliberately independent.
+func (s *StateStore) deleteLocalBookLocked(fileID int) error {
+	key := keyFor(fileID)
+	book := s.state.Books[key]
+	if book == nil {
+		return nil
 	}
-	// Clean cached PDF pages / extracted epub cache
-	_ = os.RemoveAll(filepath.Join(s.cacheDir, "pdf", k))
-	return s.saveLocked()
+	delete(s.state.Books, key)
+	if err := s.saveLocked(); err != nil {
+		s.state.Books[key] = book
+		return err
+	}
+	if err := os.Remove(book.FilePath); err != nil && !os.IsNotExist(err) {
+		s.state.Books[key] = book
+		return errors.Join(err, s.saveLocked())
+	}
+	delete(s.downloads, fileID)
+	_ = os.RemoveAll(filepath.Join(s.cacheDir, "pdf", key))
+	return nil
 }
 
 func progressKey(scope string, fileID int) string {
@@ -250,10 +284,19 @@ func (s *StateStore) SaveBookProgress(p *LocalProgress) error {
 	defer s.mu.Unlock()
 	// Derive scope in the same critical section as saving, so adoption
 	// cannot interleave with a page turn.
-	p.ProgressScope = ""
-	if book := s.state.Books[keyFor(p.FileID)]; book != nil {
-		p.ProgressScope = book.ProgressScope
+	book := s.state.Books[keyFor(p.FileID)]
+	if book == nil || p.ProgressScope != "" && book.ProgressScope != p.ProgressScope ||
+		book.BookID != 0 && p.BookID != 0 && book.BookID != p.BookID ||
+		book.Format != "" && p.Format != "" && book.Format != p.Format {
+		return fmt.Errorf("la descarga ha cambiado, vuelve a abrir el libro")
 	}
+	if book.BookID != 0 {
+		p.BookID = book.BookID
+	}
+	if book.Format != "" {
+		p.Format = book.Format
+	}
+	p.ProgressScope = book.ProgressScope
 	return s.saveProgressLocked(p)
 }
 
@@ -367,15 +410,20 @@ func (s *StateStore) SetDownloadStatus(st *DownloadStatus) {
 	s.downloads[st.FileID] = &cp
 }
 
-func (s *StateStore) GetDownloadStatus(fileID int) (*DownloadStatus, bool) {
+// Read registration and transfer together. PutLocalBook replaces an active
+// status with a completed book in one critical section.
+func (s *StateStore) downloadSnapshot(fileID int) (*LocalBook, *DownloadStatus) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st, ok := s.downloads[fileID]
-	if !ok {
-		return nil, false
+	if book := s.state.Books[keyFor(fileID)]; book != nil {
+		cp := *book
+		return &cp, nil
 	}
-	cp := *st
-	return &cp, true
+	if st := s.downloads[fileID]; st != nil {
+		cp := *st
+		return nil, &cp
+	}
+	return nil, nil
 }
 
 // Home responses can contain private reading history. Never use a shared
@@ -413,12 +461,6 @@ func (s *StateStore) catalogBooks(scope string) []*LocalBook {
 }
 
 func (s *StateStore) ClearEphemeralCache() error {
-	entries, err := os.ReadDir(s.cacheDir)
-	if err != nil {
-		return nil
-	}
-	for _, e := range entries {
-		_ = os.RemoveAll(filepath.Join(s.cacheDir, e.Name()))
-	}
-	return nil
+	// The PDF renderer owns this subdirectory only.
+	return os.RemoveAll(filepath.Join(s.cacheDir, "pdf"))
 }

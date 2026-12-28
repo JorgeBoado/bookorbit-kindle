@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
@@ -756,6 +757,30 @@ func (c *BookOrbitClient) MatchesDownloadedFile(cfg Config, fileID int, localPat
 	return got == n && bytes.Equal(localHash.Sum(nil), remoteHash.Sum(nil)), err
 }
 
+// A reverse proxy or captive Wi-Fi login may return HTML with HTTP 200.
+// Inspect the complete temporary file before publishing a successful download.
+func checkBookDownload(file *os.File, name string, size int64) error {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".epub":
+		if z, err := zip.NewReader(file, size); err == nil {
+			for _, f := range z.File {
+				if strings.HasSuffix(strings.ToLower(f.Name), ".opf") && f.UncompressedSize64 > 0 {
+					return nil
+				}
+			}
+		}
+		return errors.New("la descarga no contiene un EPUB válido")
+	case ".pdf":
+		var header [1024]byte
+		n, _ := file.ReadAt(header[:], 0)
+		if bytes.Contains(header[:n], []byte("%PDF-")) {
+			return nil
+		}
+		return errors.New("la descarga no contiene un PDF válido")
+	}
+	return errors.New("formato de descarga no compatible")
+}
+
 func (c *BookOrbitClient) DownloadFile(cfg Config, fileID int, destPath string, onProgress func(downloaded, total int64)) (int64, error) {
 	resp, err := c.openDownload(cfg, fileID)
 	if err != nil {
@@ -798,7 +823,12 @@ func (c *BookOrbitClient) DownloadFile(cfg Config, fileID int, destPath string, 
 			return 0, rerr
 		}
 	}
-	if err := f.Close(); err != nil {
+	err = checkBookDownload(f, destPath, written)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err = errors.Join(err, closeErr); err != nil {
 		_ = os.Remove(tmp)
 		return 0, err
 	}

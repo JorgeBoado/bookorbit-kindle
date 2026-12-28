@@ -160,16 +160,21 @@ func (s *Server) localBookToEnriched(lb *LocalBook) EnrichedBook {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfg.Get()
+	var warning string
+	if err := errors.Join(s.cfg.loadErr, s.state.loadErr); err != nil {
+		warning = err.Error()
+	}
 	hasAuth := cfg.APIKey != "" || cfg.AccessToken != "" || cfg.RefreshToken != ""
 	writeJSON(w, 200, map[string]any{
-		"ok":          true,
-		"serverUrl":   cfg.ServerURL,
-		"authMode":    cfg.AuthMode,
-		"username":    cfg.Username,
-		"hasAuth":     hasAuth,
-		"viewMode":    cfg.Reader.ViewMode,
-		"pendingSync": len(s.state.DirtyProgressList(s.cfg.Get().progressScope())),
-		"downloads":   len(s.state.ListLocalBooks()),
+		"ok":             true,
+		"serverUrl":      cfg.ServerURL,
+		"authMode":       cfg.AuthMode,
+		"username":       cfg.Username,
+		"hasAuth":        hasAuth,
+		"storageWarning": warning,
+		"viewMode":       cfg.Reader.ViewMode,
+		"pendingSync":    len(s.state.DirtyProgressList(s.cfg.Get().progressScope())),
+		"downloads":      len(s.state.ListLocalBooks()),
 	})
 }
 
@@ -782,7 +787,11 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 	if req.Format == "kepub" {
 		req.Format = "epub"
 	}
-	if req.FileID <= 0 || (req.Format != "epub" && req.Format != "pdf") {
+	if s.state.loadErr != nil {
+		writeErr(w, 500, s.state.loadErr.Error())
+		return
+	}
+	if req.BookID <= 0 || req.FileID <= 0 || (req.Format != "epub" && req.Format != "pdf") {
 		writeErr(w, 400, "formato no soportado (solo EPUB y PDF)")
 		return
 	}
@@ -793,13 +802,18 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 	defer s.syncWriteMu.Unlock()
 	cfg := s.ensureDownloadOwner()
 	scope := cfg.progressScope()
+	if scope == "" {
+		writeErr(w, 409, "Comprueba la conexión y la cuenta antes de descargar")
+		return
+	}
 	if req.Scope != "" && scope != req.Scope {
 		writeErr(w, 409, "Cambió la cuenta")
 		return
 	}
 
-	if lb, ok := s.state.GetLocalBook(req.FileID); ok {
-		if scope == "" || lb.ProgressScope != scope {
+	lb, st := s.state.downloadSnapshot(req.FileID)
+	if lb != nil {
+		if lb.ProgressScope != scope || lb.BookID != req.BookID || lb.Format != req.Format {
 			writeErr(w, 409, "Ya hay una copia de ese archivo en Descargas para otra cuenta o sin propietario verificado. Puedes leerla sin sincronizar o retirarla de Descargas y descargarla de nuevo desde esta cuenta.")
 			return
 		}
@@ -808,12 +822,17 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Already downloading?
-	if st, ok := s.state.GetDownloadStatus(req.FileID); ok && st.Active {
+	if st != nil && st.Active {
+		if st.Scope != scope || st.BookID != req.BookID {
+			writeErr(w, 409, "Hay otra descarga en curso para ese identificador")
+			return
+		}
 		writeJSON(w, 202, st)
 		return
 	}
 
-	st := &DownloadStatus{
+	st = &DownloadStatus{
+		Scope:  scope,
 		BookID: req.BookID,
 		FileID: req.FileID,
 		Active: true,
@@ -828,6 +847,7 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 				pct = int(dl * 100 / total)
 			}
 			s.state.SetDownloadStatus(&DownloadStatus{
+				Scope:      scope,
 				BookID:     req.BookID,
 				FileID:     req.FileID,
 				Active:     true,
@@ -838,20 +858,13 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			s.state.SetDownloadStatus(&DownloadStatus{
+				Scope:  scope,
 				BookID: req.BookID,
 				FileID: req.FileID,
 				Active: false,
 				Error:  err.Error(),
 			})
 			return
-		}
-		// Never attach a different account's cover after an account switch.
-		if req.HasCover && scope != "" && s.cfg.Get().progressScope() == scope {
-			if _, cerr := os.Stat(s.state.CoverFilePath(scope, req.BookID)); cerr != nil {
-				if raw, _, ferr := s.client.FetchCoverBytes(cfg, req.BookID); ferr == nil && len(raw) > 0 {
-					_ = s.state.SaveCover(scope, req.BookID, OptimizeCoverForEInk(raw))
-				}
-			}
 		}
 		if err := s.state.PutLocalBook(&LocalBook{
 			ProgressScope: scope,
@@ -869,10 +882,20 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 		}); err != nil {
 			_ = os.Remove(dest)
 			s.state.SetDownloadStatus(&DownloadStatus{
+				Scope:  scope,
 				BookID: req.BookID,
 				FileID: req.FileID,
 				Error:  "No se pudo guardar la descarga: " + err.Error(),
 			})
+			return
+		}
+		// Never attach a different account's cover after an account switch.
+		if req.HasCover && scope != "" && s.cfg.Get().progressScope() == scope {
+			if _, cerr := os.Stat(s.state.CoverFilePath(scope, req.BookID)); cerr != nil {
+				if raw, _, ferr := s.client.FetchCoverBytes(cfg, req.BookID); ferr == nil && len(raw) > 0 {
+					_ = s.state.SaveCover(scope, req.BookID, OptimizeCoverForEInk(raw))
+				}
+			}
 		}
 	}()
 
@@ -880,7 +903,13 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDownloadStatus(w http.ResponseWriter, r *http.Request, fileID int) {
-	if lb, ok := s.state.GetLocalBook(fileID); ok {
+	scope := s.cfg.Get().progressScope()
+	lb, st := s.state.downloadSnapshot(fileID)
+	if lb != nil {
+		if lb.ProgressScope != scope {
+			writeErr(w, 409, "La descarga pertenece a otra cuenta")
+			return
+		}
 		writeJSON(w, 200, map[string]any{
 			"active":  false,
 			"done":    true,
@@ -889,7 +918,11 @@ func (s *Server) handleDownloadStatus(w http.ResponseWriter, r *http.Request, fi
 		})
 		return
 	}
-	if st, ok := s.state.GetDownloadStatus(fileID); ok {
+	if st != nil {
+		if st.Scope != scope {
+			writeErr(w, 409, "Cambió la cuenta de descarga")
+			return
+		}
 		writeJSON(w, 200, map[string]any{
 			"active":     st.Active,
 			"done":       !st.Active && st.Error == "" && st.Percent == 100,
@@ -910,7 +943,16 @@ func (s *Server) handleDeleteLocal(w http.ResponseWriter, r *http.Request, fileI
 	}
 	s.syncWriteMu.Lock()
 	defer s.syncWriteMu.Unlock()
-	s.epub.Evict(fileID)
+	if r.URL.Query().Has("scope") {
+		book, ok := s.state.GetLocalBook(fileID)
+		if !ok || book.ProgressScope != r.URL.Query().Get("scope") || keyFor(book.BookID) != r.URL.Query().Get("bookId") {
+			writeErr(w, 409, "Cambió la copia local. Vuelve a abrir la ficha.")
+			return
+		}
+	}
+	if s.epub != nil {
+		s.epub.Evict(fileID)
+	}
 	if err := s.state.DeleteLocalBook(fileID); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -1521,7 +1563,10 @@ func (s *Server) handleClearCache(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	_ = s.state.ClearEphemeralCache()
+	if err := s.state.ClearEphemeralCache(); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

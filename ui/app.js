@@ -1033,6 +1033,10 @@
         "</div>" +
         "</div>";
 
+      if (appState.health && appState.health.storageWarning) {
+        content.innerHTML = '<div class="status-line">' + esc(appState.health.storageWarning) +
+          '. Haz una copia de la carpeta bookorbit por USB antes de restaurar los archivos y reiniciar el Kindle.</div>' + content.innerHTML;
+      }
       if(connected){
         var section = function (name) {
           $("settings-menu").className=name?"paper hidden":"paper";
@@ -1148,8 +1152,8 @@
       };
       $("btn-cfg-sync").onclick = function () { flushPendingSync(true); };
       $("btn-cfg-cache").onclick = function () {
-        apiReq("POST", "/api/cache/clear", {}, function () {
-          showToast("Caché temporal limpiada");
+        apiReq("POST", "/api/cache/clear", {}, function (err) {
+          showToast(err || "Caché temporal limpiada");
         });
       };
       $("btn-cfg-logout").onclick = function () {
@@ -1163,12 +1167,20 @@
 
   // ===== BOOK DETAIL BOTTOM SHEET & DOWNLOAD =====
 
+  var detailSerial = 0;
   function openBookModal(book, autoDownload) {
+    var serial = ++detailSerial;
+    function confirmRemoval(visible) {
+      $("delete-confirm").className = visible ? "detail-actions" : "hidden";
+      $("detail-actions").className = visible ? "detail-actions hidden" : "detail-actions";
+    }
+    confirmRemoval(false);
+    $("delete-confirm-btn").disabled = false;
     appState.detailBook = book;
     $("book-links").style.display = book.localOnly ? "none" : "";
     $("book-links").onclick=function(){moreBook(book);};
     if (appState.dlTimer) {
-      clearInterval(appState.dlTimer);
+      clearTimeout(appState.dlTimer);
       appState.dlTimer = null;
     }
 
@@ -1204,6 +1216,7 @@
         lockBtn.disabled = true;
         lockBtn.textContent = "Guardando...";
         apiReq("POST", "/api/lockscreen", { bookId: appState.detailBook.id, title: appState.detailBook.title || "" }, function (err) {
+          if (serial !== detailSerial) return;
           lockBtn.disabled = false;
           if (err) {
             lockBtn.textContent = "Portada bloqueo";
@@ -1224,6 +1237,7 @@
     readBtn.onclick = function () {
       readBtn.disabled = true;
       toggleBookReadStatus(appState.detailBook, function (err, newStatus) {
+        if (serial !== detailSerial) return;
         readBtn.disabled = false;
         if (err) return;
         var nowRead = newStatus === "read";
@@ -1244,7 +1258,7 @@
       adoptBtn.disabled = true;
       adoptBtn.textContent = "Comprobando archivo…";
       apiReq("POST", "/api/local/" + book.fileId + "/adopt-progress", {}, function (err) {
-        if (appState.detailBook !== book) return;
+        if (serial !== detailSerial) return;
         adoptBtn.disabled = false;
         adoptBtn.textContent = "Vincular progreso";
         if (err) { showToast(err, 4200); return; }
@@ -1263,21 +1277,27 @@
     }
 
     primaryBtn.onclick = function () {
-      if (appState.detailBook.downloaded) {
+      if (book.downloaded) {
         closeBookModal();
-        openReader(appState.detailBook);
+        openReader(book);
       } else {
-        startDownloadAndOpen(appState.detailBook);
+        startDownloadAndOpen(book);
       }
     };
 
-    deleteBtn.onclick = function () {
-      apiReq("DELETE", "/api/local/" + appState.detailBook.fileId, null, function (err) {
+    deleteBtn.onclick = function () { confirmRemoval(true); };
+    $("delete-cancel").onclick = function () { confirmRemoval(false); };
+    $("delete-confirm-btn").onclick = function () {
+      this.disabled = true;
+      apiReq("DELETE", "/api/local/" + book.fileId + "?bookId=" + book.id +
+        "&scope=" + encodeURIComponent(book.scope || ""), null, function (err) {
+        if (serial !== detailSerial) return;
+        $("delete-confirm-btn").disabled = false;
         if (err) {
           showToast("Error: " + err);
           return;
         }
-        appState.detailBook.downloaded = false;
+        book.downloaded = false;
         showToast("Descarga eliminada del Kindle");
         closeBookModal();
         setActiveTab(appState.tab);
@@ -1289,7 +1309,7 @@
 
     if (!book.localOnly && !book.description && appState.online) {
       apiReq("GET", "/api/book/" + book.id, null, function (err, res) {
-        if (!err && res && res.book && appState.detailBook && appState.detailBook.id === book.id) {
+        if (!err && res && res.book && serial === detailSerial) {
           if (res.book.description) {
             $("detail-desc").textContent = res.book.description;
           }
@@ -1303,8 +1323,10 @@
   }
 
   function closeBookModal() {
+    detailSerial++;
+    appState.detailBook = null;
     if (appState.dlTimer) {
-      clearInterval(appState.dlTimer);
+      clearTimeout(appState.dlTimer);
       appState.dlTimer = null;
     }
     $("detail-modal").className = "modal hidden";
@@ -1318,43 +1340,41 @@
     $("detail-dl-fill").style.width = "5%";
     $("detail-dl-text").textContent = "Conectando con BookOrbit...";
 
-    apiReq("POST", "/api/download", downloadPayload(book), function (err, res) {
-      if (err) {
-        primaryBtn.disabled = false;
-        primaryBtn.textContent = "Reintentar descarga";
-        $("detail-dl-text").textContent = "Error: " + err;
-        return;
-      }
-      if (res.alreadyDownloaded) {
-        book.downloaded = true;
-        closeBookModal();
-        openReader(book);
-        return;
-      }
-
-      appState.dlTimer = setInterval(function () {
-        apiReq("GET", "/api/download/" + book.fileId + "/status", null, function (serr, st) {
-          if (serr || !st) return;
-          if (st.error) {
-            clearInterval(appState.dlTimer);
-            appState.dlTimer = null;
-            primaryBtn.disabled = false;
-            primaryBtn.textContent = "Reintentar descarga";
-            $("detail-dl-text").textContent = "Error: " + st.error;
-            return;
-          }
+    var serial = detailSerial, errors = 0;
+    function fail(message) {
+      primaryBtn.disabled = false;
+      primaryBtn.textContent = "Reintentar descarga";
+      $("detail-dl-text").textContent = "Error: " + message;
+    }
+    function ready() {
+      book.downloaded = true;
+      closeBookModal();
+      openReader(book);
+    }
+    function poll() {
+      if (serial !== detailSerial) return;
+      apiReq("GET", "/api/download/" + book.fileId + "/status", null, function (err, st) {
+        if (serial !== detailSerial) return;
+        if (err || !st) {
+          if (++errors >= 3) return fail(err || "Servicio local no disponible");
+        } else {
+          errors = 0;
+          if (st.error) return fail(st.error);
+          if (st.done) return ready();
+          if (!st.active) return fail("Descarga interrumpida");
           var pct = st.percent || 0;
           $("detail-dl-fill").style.width = Math.max(5, pct) + "%";
-          $("detail-dl-text").textContent = "Descargando... " + pct + "%" + (st.total ? " (" + formatBytes(st.downloaded) + " / " + formatBytes(st.total) + ")" : "");
-          if (st.done) {
-            clearInterval(appState.dlTimer);
-            appState.dlTimer = null;
-            book.downloaded = true;
-            closeBookModal();
-            openReader(book);
-          }
-        });
-      }, 400);
+          $("detail-dl-text").textContent = "Descargando... " + (st.total > 0 ?
+            pct + "% (" + formatBytes(st.downloaded) + " / " + formatBytes(st.total) + ")" : formatBytes(st.downloaded));
+        }
+        appState.dlTimer = setTimeout(poll, 600);
+      });
+    }
+    apiReq("POST", "/api/download", downloadPayload(book), function (err, res) {
+      if (serial !== detailSerial) return;
+      if (err) return fail(err);
+      if (res.alreadyDownloaded) return ready();
+      poll();
     });
   }
 
@@ -1548,7 +1568,7 @@
       function finish(ok) { if (ok) { b.downloaded = true; done++; } else failed++; next(); }
       function poll() {
         apiReq("GET", "/api/download/" + b.fileId + "/status", null, function (err, st) {
-          if (err || !st || st.error || ++attempts > 630) finish(false);
+          if (err || !st || st.error || (!st.done && !st.active) || ++attempts > 630) finish(false);
           else if (st.done) finish(true);
           else setTimeout(poll, 1000);
         });
@@ -2042,6 +2062,7 @@
     var pct = computeEpubPercent();
     var frac = epubState.totalPages > 0 ? (epubState.page / epubState.totalPages) : 0;
     apiReq("POST", "/api/sync/progress?sync=" + (pushRemote ? "1" : "0"), {
+      progressScope: epubState.book.scope || "",
       bookId: epubState.book.id,
       fileId: epubState.book.fileId,
       format: "epub",
@@ -2268,6 +2289,7 @@
     var requestSerial = ++progressRequestSerial;
     var pct = Math.round(((pdfState.page / pdfState.totalPages) * 100) * 100) / 100;
     apiReq("POST", "/api/sync/progress?sync=" + (pushRemote ? "1" : "0"), {
+      progressScope: pdfState.book.scope || "",
       bookId: pdfState.book.id,
       fileId: pdfState.book.fileId,
       format: "pdf",
@@ -3394,6 +3416,7 @@
         setTimeout(startupUpdate,3500);setInterval(catchUp,120000);
         setTimeout(checkJobs,6000); setInterval(checkJobs,300000);
         appState.health = health;
+        if (health.storageWarning) showToast("Revisa el almacenamiento. " + health.storageWarning, 12000);
         appState.viewMode = (health.viewMode === "list") ? "list" : "grid";
         updateSyncBadge(health.pendingSync || 0);
         if (!health.hasAuth && (!health.downloads || health.downloads === 0)) {

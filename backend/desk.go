@@ -264,10 +264,5 @@ func (s *StateStore) retireCopy(b *LocalBook, p *LocalProgress) error {
 	if live == nil || cur == nil || live.LastOpenedAt != b.LastOpenedAt || live.DownloadedAt != b.DownloadedAt || !safeToRetire(live, cur, p.Revision, b.FilePath) {
 		return os.ErrInvalid
 	}
-	if err := os.Remove(live.FilePath); err != nil {
-		return err
-	}
-	delete(s.state.Books, key)
-	_ = os.RemoveAll(filepath.Join(s.cacheDir, "pdf", key))
-	return s.saveLocked()
+	return s.deleteLocalBookLocked(b.FileID)
 }

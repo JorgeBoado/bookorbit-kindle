@@ -63,9 +63,10 @@ func defaultConfig() Config {
 }
 
 type ConfigStore struct {
-	mu   sync.RWMutex
-	path string
-	cfg  Config
+	loadErr error
+	mu      sync.RWMutex
+	path    string
+	cfg     Config
 }
 
 func NewConfigStore(dataDir string) *ConfigStore {
@@ -79,33 +80,35 @@ func NewConfigStore(dataDir string) *ConfigStore {
 
 func (cs *ConfigStore) load() {
 	b, err := os.ReadFile(cs.path)
-	if err != nil {
-		_ = cs.Save(cs.cfg)
+	if os.IsNotExist(err) {
+		cs.loadErr = cs.Save(cs.cfg)
 		return
 	}
 	c := defaultConfig()
-	if err := json.Unmarshal(b, &c); err == nil {
-		c.ServerURL = normalizeServerURL(c.ServerURL)
-		if c.Reader.FontSize < 24 || c.Reader.FontSize > 76 {
-			c.Reader.FontSize = 40
-		}
-		if c.Reader.LineHeight < 1.0 || c.Reader.LineHeight > 2.5 {
-			c.Reader.LineHeight = 1.6
-		}
-		if c.Reader.PdfDpi < 96 || c.Reader.PdfDpi > 300 {
-			c.Reader.PdfDpi = 170
-		}
-		if c.Reader.PdfZoom < 80 || c.Reader.PdfZoom > 250 {
-			c.Reader.PdfZoom = 100
-		}
-		if c.Reader.ViewMode != "list" {
-			c.Reader.ViewMode = "grid"
-		}
-		if c.DeviceLabel == "" {
-			c.DeviceLabel = "Kindle"
-		}
-		cs.cfg = c
+	if err != nil || strings.TrimSpace(string(b)) == "null" || json.Unmarshal(b, &c) != nil {
+		cs.loadErr = fmt.Errorf("no se pudo leer config.json, se conserva el original")
+		return
 	}
+	c.ServerURL = normalizeServerURL(c.ServerURL)
+	if c.Reader.FontSize < 24 || c.Reader.FontSize > 76 {
+		c.Reader.FontSize = 40
+	}
+	if c.Reader.LineHeight < 1.0 || c.Reader.LineHeight > 2.5 {
+		c.Reader.LineHeight = 1.6
+	}
+	if c.Reader.PdfDpi < 96 || c.Reader.PdfDpi > 300 {
+		c.Reader.PdfDpi = 170
+	}
+	if c.Reader.PdfZoom < 80 || c.Reader.PdfZoom > 250 {
+		c.Reader.PdfZoom = 100
+	}
+	if c.Reader.ViewMode != "list" {
+		c.Reader.ViewMode = "grid"
+	}
+	if c.DeviceLabel == "" {
+		c.DeviceLabel = "Kindle"
+	}
+	cs.cfg = c
 }
 
 func (cs *ConfigStore) Get() Config {
@@ -117,6 +120,9 @@ func (cs *ConfigStore) Get() Config {
 func (cs *ConfigStore) Save(c Config) error {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	if cs.loadErr != nil {
+		return cs.loadErr
+	}
 	c.ServerURL = normalizeServerURL(c.ServerURL)
 	if c.DeviceLabel == "" {
 		c.DeviceLabel = "Kindle"
@@ -132,6 +138,9 @@ func (cs *ConfigStore) Save(c Config) error {
 func (cs *ConfigStore) Mutate(edit func(*Config) bool) (bool, error) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
+	if cs.loadErr != nil {
+		return false, cs.loadErr
+	}
 	next := cs.cfg
 	if !edit(&next) {
 		return false, nil
@@ -230,8 +239,20 @@ func atomicWriteJSON(path string, v any) error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
 		return err
+	}
+	defer os.Remove(tmp)
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	return os.Rename(tmp, path)
 }
