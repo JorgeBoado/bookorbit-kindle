@@ -866,6 +866,11 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if err := s.evictReaders(req.FileID, req.Format); err != nil {
+			_ = os.Remove(dest)
+			s.state.SetDownloadStatus(&DownloadStatus{Scope: scope, BookID: req.BookID, FileID: req.FileID, Error: "No se pudo renovar la caché de lectura"})
+			return
+		}
 		if err := s.state.PutLocalBook(&LocalBook{
 			ProgressScope: scope,
 			BookID:        req.BookID,
@@ -936,6 +941,16 @@ func (s *Server) handleDownloadStatus(w http.ResponseWriter, r *http.Request, fi
 	writeJSON(w, 200, map[string]any{"active": false, "done": false, "percent": 0})
 }
 
+func (s *Server) evictReaders(fileID int, format string) error {
+	if s.epub != nil {
+		s.epub.Evict(fileID)
+	}
+	if s.pdf != nil && fileID > 0 && format == "pdf" {
+		return s.pdf.clearCache(fileID)
+	}
+	return nil
+}
+
 func (s *Server) handleDeleteLocal(w http.ResponseWriter, r *http.Request, fileID int) {
 	if r.Method != "DELETE" && r.Method != "POST" {
 		writeErr(w, 405, "method not allowed")
@@ -943,15 +958,16 @@ func (s *Server) handleDeleteLocal(w http.ResponseWriter, r *http.Request, fileI
 	}
 	s.syncWriteMu.Lock()
 	defer s.syncWriteMu.Unlock()
+	book, ok := s.state.GetLocalBook(fileID)
 	if r.URL.Query().Has("scope") {
-		book, ok := s.state.GetLocalBook(fileID)
 		if !ok || book.ProgressScope != r.URL.Query().Get("scope") || keyFor(book.BookID) != r.URL.Query().Get("bookId") {
 			writeErr(w, 409, "Cambió la copia local. Vuelve a abrir la ficha.")
 			return
 		}
 	}
-	if s.epub != nil {
-		s.epub.Evict(fileID)
+	if ok && s.evictReaders(fileID, book.Format) != nil {
+		writeErr(w, 500, "No se pudo retirar la caché de lectura")
+		return
 	}
 	if err := s.state.DeleteLocalBook(fileID); err != nil {
 		writeErr(w, 500, err.Error())
@@ -1501,7 +1517,7 @@ func (s *Server) handleLocalBookRoutes(w http.ResponseWriter, r *http.Request) {
 			}
 			w.Header().Set("Content-Type", ct)
 			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("Cache-Control", "private, max-age=86400")
+			w.Header().Set("Cache-Control", "private, no-store")
 			w.WriteHeader(200)
 			_, _ = w.Write(b)
 		default:
@@ -1546,7 +1562,7 @@ func (s *Server) handleLocalBookRoutes(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			w.Header().Set("Content-Type", "image/png")
-			w.Header().Set("Cache-Control", "public, max-age=3600")
+			w.Header().Set("Cache-Control", "private, no-store")
 			w.WriteHeader(200)
 			_, _ = w.Write(pngBytes)
 		default:
@@ -1563,7 +1579,13 @@ func (s *Server) handleClearCache(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
-	if err := s.state.ClearEphemeralCache(); err != nil {
+	var err error
+	if s.pdf != nil {
+		err = s.pdf.clearCache(0)
+	} else {
+		err = s.state.ClearEphemeralCache()
+	}
+	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}

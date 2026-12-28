@@ -165,3 +165,40 @@ func TestPdfCanceledVisibleRequestDoesNotStartDraw(t *testing.T) {
 		t.Fatalf("no debería haberse ejecutado mutool: %v", err)
 	}
 }
+
+func TestPDFOutlineWithMuPDFMarkers(t *testing.T) {
+	raw := "-\t\"Parte una\"\t#page=1&view=Fit\n|\t\t\"Anexo \\\"A\\\"\"\t#page=2&zoom=100\n+\t\"Fin\" #page=3\r\n\"Classic\" #page=2\n|\t\"Absent\" #page=8\n|\t\"External\" https://example.test\n"
+	toc := parsePDFOutline(raw, 3)
+	if len(toc) != 4 || toc[0].Level != 0 || toc[1].Title != `Anexo "A"` || toc[1].Level != 1 || toc[2].Page != 3 || toc[3].Title != "Classic" {
+		t.Fatalf("outline=%+v", toc)
+	}
+}
+
+func TestPdfRetireCancelsPendingAndEvictsOnlyOneBook(t *testing.T) {
+	pm, path, _ := newFakePdfManager(t, "2", "")
+	if _, err := pm.GetMeta(42, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.GetMeta(47, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.RenderPage(42, path, 1, 150, false); err != nil {
+		t.Fatal(err)
+	}
+	waitPdf(t, 2*time.Second, func() bool {
+		r, _ := os.ReadFile(os.Getenv("PDF_TEST_LOG"))
+		return strings.Contains(string(r), "2\n")
+	})
+	if err := pm.clearCache(42); err != nil {
+		t.Fatal(err)
+	}
+	if pm.metaCache[42] != nil || pm.metaCache[47] == nil {
+		t.Fatal("wrong file metadata evicted")
+	}
+	if _, err := os.Stat(pm.pageCachePath(42, 1, 150, false)); !os.IsNotExist(err) {
+		t.Fatal("old page still present", err)
+	}
+	if err := pm.clearCache(0); err != nil || len(pm.metaCache) > 0 {
+		t.Fatal("clear failed", err)
+	}
+}

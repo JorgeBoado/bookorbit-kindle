@@ -1443,6 +1443,7 @@ html, body {
   vertical-align: middle;
 }
 
+#pdf-retry { z-index:620; color:#000; cursor:pointer; }
 .pdf-loading {
   position: absolute;
   top: 50%;

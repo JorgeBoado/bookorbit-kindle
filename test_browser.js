@@ -229,8 +229,35 @@ async function run() {
           await page.click("#epub-sync-btn");
           await page.click("#jump");
           await note.waitFor();
-        } else await page.waitForSelector("#pdf-img[src]");
-        await page.click("#" + mode + "-tap-right");
+        } else {
+          await page.waitForSelector("#pdf-img[src]");
+          await page.route(
+            "**/pdf/page/2?**",
+            (route) => route.fulfill({ status: 503, body: "retry" }),
+            { times: 1 },
+          );
+          const saved = [];
+          page.on("request", (r) => {
+            if (
+              r.url().includes("/api/sync/progress") &&
+              r.postDataJSON().format === "pdf"
+            )
+              saved.push(r.postDataJSON().page);
+          });
+          await page.click("#pdf-tap-right");
+          await page.waitForSelector("#pdf-retry");
+          assert.deepEqual(saved, []);
+          assert.match(await page.getAttribute("#pdf-img", "src"), /page\/1\?/);
+          const sent = page.waitForRequest(
+            (r) =>
+              r.url().includes("/api/sync/progress") &&
+              r.postDataJSON().format === "pdf",
+          );
+          await page.click("#pdf-retry");
+          assert.equal((await sent).postDataJSON().page, 2);
+          assert.match(await page.getAttribute("#pdf-img", "src"), /page\/2\?/);
+        }
+        if (mode === "epub") await page.click("#epub-tap-right");
         await page.click("#" + mode + "-tap-center");
         await page.waitForSelector("#" + mode + "-back-btn");
         const clipped = await page

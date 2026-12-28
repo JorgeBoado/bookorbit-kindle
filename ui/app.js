@@ -81,7 +81,8 @@
     hudOpen: false,
     syncTimer: null,
     lastSyncLabel: "",
-    prefetchImg: null
+    pendingImage: null,
+    ready: false
   };
 
   // ===== Helpers =====
@@ -1524,8 +1525,8 @@
     $("marks-panel").className = "reader-drawer hidden";
     if (appState.readerMode === "pdf") {
       togglePdfHud(false);
-      loadPdfPage(m.pageIndex + 1);
-      schedulePdfSave(true);
+      rememberJump();
+      loadPdfPage(m.pageIndex + 1, true);
       return;
     }
     var point = (m.cfi || "").replace(/,([^,]+),[^,]+\)$/, "$1[;s=a])");
@@ -2257,7 +2258,10 @@
   function openPdfReader(book) {
     var openingRevision = ++progressRequestSerial;
     setReaderMode("pdf");
+    cancelPdfImage();
+    pdfState.ready = false;
     pdfState.book = book;
+    pdfState.prefs = null;
     pdfState.meta = null;
     pdfState.page = 1;
     pdfState.totalPages = 1;
@@ -2277,8 +2281,8 @@
 
     apiReq("GET", "/api/local/" + book.fileId + "/pdf/meta", null, function (err, data) {
       if (appState.readerMode !== "pdf" || openingRevision !== progressRequestSerial) return;
-      if (err) {
-        showToast("Error abriendo PDF: " + err, 3500);
+      if (err || !data || !data.meta || !(data.meta.pageCount > 0)) {
+        showToast("Error abriendo PDF: " + (err || "Sin páginas disponibles"), 3500);
         closePdfReader();
         return;
       }
@@ -2323,7 +2327,9 @@
       clearTimeout(pdfState.syncTimer);
       pdfState.syncTimer = null;
     }
+    cancelPdfImage();
     if (save && pdfState.book && pdfState.meta) savePdfProgress(true,false,afterSave);
+    $("pdf-img").removeAttribute("src");
     setReaderMode(null);
     readerFullscreen(false);
     $("pdf-view").className = "reader-shell hidden";
@@ -2340,25 +2346,55 @@
     );
   }
 
-  function loadPdfPage(page) {
+  function cancelPdfImage() {
+    var img = pdfState.pendingImage;
+    pdfState.pendingImage = null;
+    if (img) {
+      img.onload = img.onerror = null;
+      img.removeAttribute("src");
+    }
+    $("pdf-retry").className = "pdf-loading hidden";
+    $("pdf-retry").onclick = null;
+  }
+
+  // The daemon already prefetches adjacent pages. Keep the last good page
+  // visible (and saved) until the requested one has actually decoded.
+  function loadPdfPage(page, save) {
+    if (!pdfState.meta || appState.readerMode !== "pdf") return;
     if (page < 1) page = 1;
     if (page > pdfState.totalPages) page = pdfState.totalPages;
-    pdfState.page = page;
-    updatePdfFooter();
-
-    var img = $("pdf-img");
+    cancelPdfImage();
+    if (typeof save === "boolean") progressRequestSerial++;
+    var img = new Image();
+    pdfState.pendingImage = img;
     var loader = $("pdf-loading");
     loader.className = "pdf-loading";
+    img.className = "pdf-img";
+    img.id = "pdf-img";
+    img.alt = "Página PDF";
     img.onload = function () {
+      if (pdfState.pendingImage !== img || appState.readerMode !== "pdf") return;
+      pdfState.pendingImage = null;
+      img.onload = img.onerror = null;
+      var previous = $("pdf-img");
+      previous.parentNode.replaceChild(img, previous);
       loader.className = "pdf-loading hidden";
-      if (pdfState.page + 1 <= pdfState.totalPages) {
-        pdfState.prefetchImg = new Image();
-        pdfState.prefetchImg.src = pdfPageUrl(pdfState.page + 1);
-      }
+      if (save === false && page === pdfState.page + 1) recordReading(true);
+      var changed = page !== pdfState.page;
+      pdfState.ready = true;
+      pdfState.page = page;
+      updatePdfFooter();
+      if (changed && typeof save === "boolean") schedulePdfSave(save);
     };
     img.onerror = function () {
+      if (pdfState.pendingImage !== img || appState.readerMode !== "pdf") return;
+      pdfState.pendingImage = null;
       loader.className = "pdf-loading hidden";
-      showToast("Error renderizando página " + page);
+      var retry = $("pdf-retry");
+      retry.textContent = "No se pudo mostrar la página " + page + ". Reintentar";
+      retry.className = "pdf-loading";
+      retry.onclick = function () { loadPdfPage(page, save); };
+      if (!pdfState.ready) togglePdfHud(true);
     };
     img.src = pdfPageUrl(page);
   }
@@ -2383,7 +2419,7 @@
   }
 
   function savePdfProgress(pushRemote, notify, afterSave) {
-    if (!pdfState.book || !pdfState.meta) return;
+    if (!pdfState.book || !pdfState.meta || (reading && !pdfState.ready)) return;
     var requestSerial = ++progressRequestSerial;
     var pct = Math.round(((pdfState.page / pdfState.totalPages) * 100) * 100) / 100;
     apiReq("POST", "/api/sync/progress?sync=" + (pushRemote ? "1" : "0"), {
@@ -2407,10 +2443,9 @@
 
   function pdfNextPage() {
     if (pdfState.hudOpen) { togglePdfHud(false); return; }
+    if (!pdfState.ready || pdfState.pendingImage) return;
     if (pdfState.page < pdfState.totalPages) {
-      recordReading(true);
-      loadPdfPage(pdfState.page + 1);
-      schedulePdfSave(false);
+      loadPdfPage(pdfState.page + 1, false);
     } else {
       endOffer(pdfState.book);
       schedulePdfSave(true);
@@ -2419,9 +2454,9 @@
 
   function pdfPrevPage() {
     if (pdfState.hudOpen) { togglePdfHud(false); return; }
+    if (!pdfState.ready || pdfState.pendingImage) return;
     if (pdfState.page > 1) {
-      loadPdfPage(pdfState.page - 1);
-      schedulePdfSave(false);
+      loadPdfPage(pdfState.page - 1, false);
     }
   }
 
@@ -2468,8 +2503,7 @@
         rememberJump();
         var pg = parseInt(this.getAttribute("data-pg"), 10);
         togglePdfHud(false);
-        loadPdfPage(pg);
-        schedulePdfSave(true);
+        loadPdfPage(pg, true);
       };
     }
   }
@@ -2631,18 +2665,19 @@
     $("pdf-tap-right").onclick = pdfNextPage;
     $("pdf-tap-left").onclick = pdfPrevPage;
     $("pdf-tap-center").onclick = function () {
+      if (pdfState.book && !pdfState.meta) return;
       togglePdfHud();
       if (!pdfState.hudOpen) readerFullscreen(true);
     };
     $("pdf-back-btn").onclick = closeReaderIfOpen;
     $("pdf-sync-btn").onclick = toolMenu;
-    $("pdf-prev-1").onclick = function () { loadPdfPage(pdfState.page - 1); schedulePdfSave(false); };
-    $("pdf-next-1").onclick = function () { if (pdfState.page < pdfState.totalPages) recordReading(true); loadPdfPage(pdfState.page + 1); schedulePdfSave(false); };
-    $("pdf-prev-10").onclick = function () { loadPdfPage(pdfState.page - 10); schedulePdfSave(true); };
-    $("pdf-next-10").onclick = function () { loadPdfPage(pdfState.page + 10); schedulePdfSave(true); };
+    $("pdf-prev-1").onclick = function () { loadPdfPage(pdfState.page - 1, false); };
+    $("pdf-next-1").onclick = function () { loadPdfPage(pdfState.page + 1, false); };
+    $("pdf-prev-10").onclick = function () { loadPdfPage(pdfState.page - 10, true); };
+    $("pdf-next-10").onclick = function () { loadPdfPage(pdfState.page + 10, true); };
     $("pdf-page-go").onclick = function () {
       var v = parseInt($("pdf-page-input").value, 10);
-      if (!isNaN(v)) { loadPdfPage(v); schedulePdfSave(true); }
+      if (!isNaN(v)) { rememberJump(); loadPdfPage(v, true); }
     };
     $("pdf-opt-btn").onclick = function () { $("pdf-opt-panel").className = "reader-panel"; };
     $("pdf-opt-close").onclick = function () { togglePdfHud(false); readerFullscreen(true); };
@@ -3150,7 +3185,7 @@
     var pos=jumps.pop();
     if(!pos)return;
     closeTool();
-    if(pos.page){loadPdfPage(pos.page);schedulePdfSave(true);}
+    if(pos.page){loadPdfPage(pos.page, true);}
     else loadEpubChapter(pos.chapter,pos.fraction,function(){scheduleEpubSave(true);},pos.cfi);
   }
   function toolMenu(){
@@ -3183,7 +3218,7 @@
         html+=row("result"+i,hit.label||"Capítulo "+(hit.index+1),hit.snippet);
         buttons["result"+i]=function(){
           rememberJump();closeTool();
-          if(pdf){loadPdfPage(hit.index+1);schedulePdfSave(true);}
+          if(pdf){loadPdfPage(hit.index+1, true);}
           else loadEpubChapter(hit.index,0,function(){scheduleEpubSave(true);},null,null,q);
         };
       });

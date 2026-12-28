@@ -140,8 +140,9 @@ func (s *Server) handleDesk(w http.ResponseWriter, r *http.Request) {
 					writeErr(w, 409, "Se conserva la copia hasta confirmar el progreso")
 					return
 				}
-				if s.epub != nil {
-					s.epub.Evict(b.FileID)
+				if err := s.evictReaders(b.FileID, b.Format); err != nil {
+					writeErr(w, 500, "No se pudo retirar la caché de lectura")
+					return
 				}
 				if err := s.state.retireCopy(b, p); err != nil {
 					writeErr(w, 409, "No se pudo retirar la copia")

@@ -58,7 +58,7 @@ def make_sample_epub(path: str):
 def make_sample_pdf(path: str):
     # Minimal valid 2-page PDF
     objects = []
-    objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    objects.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>\nendobj\n")
     objects.append(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n")
     objects.append(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>\nendobj\n")
     stream1 = b"BT /F1 24 Tf 100 700 Td (BookOrbit Kindle PDF Page 1) Tj ET"
@@ -67,6 +67,10 @@ def make_sample_pdf(path: str):
     stream2 = b"BT /F1 24 Tf 100 700 Td (BookOrbit Kindle PDF Page 2) Tj ET"
     objects.append(f"6 0 obj\n<< /Length {len(stream2)} >>\nstream\n".encode() + stream2 + b"\nendstream\nendobj\n")
     objects.append(b"7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+
+    objects.append(b"8 0 obj\n<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 2 >>\nendobj\n")
+    objects.append(b"9 0 obj\n<< /Title (Part One) /Parent 8 0 R /Dest [3 0 R /Fit] /First 10 0 R /Last 10 0 R /Count 1 >>\nendobj\n")
+    objects.append(b'10 0 obj\n<< /Title (Appendix "A") /Parent 9 0 R /Dest [5 0 R /Fit] >>\nendobj\n')
 
     out = bytearray(b"%PDF-1.4\n")
     offsets = [0]
@@ -173,6 +177,11 @@ def main():
         # Verify ARMv7 mutool PDF meta & grayscale PNG render + auto-crop!
         pm = get_json(base + "/api/local/202/pdf/meta")
         assert pm["meta"]["pageCount"] == 2, pm
+        assert pm["meta"]["toc"] == [
+            {"title": "Part One", "page": 1, "level": 0},
+            {"title": 'Appendix "A"', "page": 2, "level": 1},
+        ], pm
+        print("[PASS] ARMv7 PDF nested outline and escaped titles")
         with urllib.request.urlopen(base + "/api/local/202/pdf/page/1?dpi=150&crop=1", timeout=20) as r:
             png = r.read()
             assert png[:8] == b"\x89PNG\r\n\x1a\n", "not a valid PNG"
