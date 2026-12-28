@@ -1,6 +1,8 @@
 # Auditoría de BookOrbit para Kindle · 28 de diciembre de 2026
 
-El cliente `ba1cb28` está preparado para una **prueba por USB en un Kindle con instalación completa**. Parte de [`a741820`](https://github.com/luisyr1/bookorbit-kindle/commit/a7418205350cb45cfeaa0577738daf5a899a9469), que ya incluye los arreglos de sintaxis para Mesquite y de renovación temporal. La revisión `d2cc243` añade pruebas y cambios de integración continua. El programa instalado es el mismo.
+Para instalar las correcciones utiliza la [actualización v1.6.1](https://github.com/luisyr1/bookorbit-kindle/releases/tag/v1.6.1). El ZIP y la suma del apartado de pruebas identifican la compilación local previa a la publicación.
+
+La auditoría se hizo con el cliente `ba1cb28`. Parte de [`a741820`](https://github.com/luisyr1/bookorbit-kindle/commit/a7418205350cb45cfeaa0577738daf5a899a9469), que ya incluye los arreglos de sintaxis para Mesquite y de renovación temporal. La revisión `d2cc243` añade pruebas y cambios de integración continua. El programa instalado es el mismo.
 
 El síntoma de conexión se reprodujo con un servidor de prueba. En el Kindle afectado todavía falta distinguir entre un fallo de Wi-Fi, una sesión local desactualizada y un rechazo del servidor. No se usaron credenciales, libros ni cuentas reales.
 

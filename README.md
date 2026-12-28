@@ -90,11 +90,13 @@ cd bookorbit-kindle
 
 ## Guía rápida en español
 
+**Actualización v1.6.1** · Si BookOrbit abre y ya tienes la versión 1.2 o posterior, entra en **Ajustes → Sistema y actualizaciones → Buscar actualización**. En versiones antiguas el botón está directamente en Ajustes. Pulsa **Instalar**, espera la confirmación y vuelve a abrir BookOrbit desde la biblioteca. Si la pantalla se queda en blanco al arrancar, utiliza el ZIP de actualización por USB.
+
 1. Necesitas un **Kindle con jailbreak** en firmware **5.16.3 o superior (`armhf`)** con soporte de *scriptlets* y Mesquite (por ejemplo AdBreak / WinterBreak + Hotfix).
 2. Si el Kindle ya tiene una instalación completa, basta con el ZIP de actualización. Para instalar desde cero, descarga también [la base completa v1.1.0](https://github.com/luisyr1/bookorbit-kindle/releases/tag/v1.1.0), que contiene MuPDF y FBInk.
 3. Cierra BookOrbit, conecta el Kindle por USB y guarda una copia de `bookorbit/` y `documents/BookOrbit.sh` si existen. En un Kindle nuevo, extrae primero la base en la raíz. Después extrae el [ZIP de actualización](https://github.com/luisyr1/bookorbit-kindle/releases/latest) en la misma raíz. Combina las carpetas y sobrescribe solo los archivos coincidentes. Conserva la carpeta de datos.
 4. Expulsa el Kindle y abre **BookOrbit** desde la biblioteca. Introduce la URL base del servidor, por ejemplo `https://bookorbit.example.com`, y entra con usuario y contraseña o una API key.
-5. En la versión de desarrollo, **Ajustes → Cuenta y conexión → Comprobar conexión** verifica la cuenta que está guardada. Si faltan los datos de renovación, vuelve a iniciar sesión con **Editar conexión**. Si falla un cambio de cuenta, se mantiene la anterior. Evita compartir `config.json` y `session.js` del dispositivo.
+5. Desde la versión 1.6.1, **Ajustes → Cuenta y conexión → Comprobar conexión** verifica la cuenta que está guardada. Si faltan los datos de renovación, vuelve a iniciar sesión con **Editar conexión**. Si falla un cambio de cuenta, se mantiene la anterior. Evita compartir `config.json` y `session.js` del dispositivo.
 
 En **Offline**, abre la ficha para leer una copia sin Wi-Fi o retirarla con confirmación. Las posiciones y las marcas se conservan al quitar la copia. Las descargas de otra cuenta se pueden leer localmente y sus avances quedan separados. Para vincular una copia antigua sin propietario, usa **Vincular progreso** con Wi-Fi. Se compara el archivo completo antes de vincular la posición. Las marcas antiguas se mantienen en el dispositivo.
 
@@ -163,7 +165,7 @@ MIT — see [LICENSE](LICENSE).
 
 ### Paquete para actualizar por Wi-Fi
 
-Al preparar una versión, actualiza la constante kindleVersion de backend/update.go y ejecuta el build. El script kindle/package_update.py genera un ZIP adicional en dist con el sufijo -update-armhf.zip. Adjunta ese archivo a la publicación estable con la misma etiqueta de versión, junto al paquete completo. El actualizador requiere el SHA-256 que devuelve GitHub y solo instala el cliente ARM, la interfaz y el lanzador. Conserva los componentes PDF y FBInk existentes. Si cambian las dependencias nativas, utiliza el paquete completo por USB. Las copias anteriores quedan en bookorbit/.previous-*.
+Al preparar una versión, actualiza la constante kindleVersion de backend/update.go y ejecuta el build. El script kindle/package_update.py genera un ZIP adicional en dist con el sufijo -update-armhf.zip. Adjunta ese archivo y su suma SHA-256 a la publicación estable con la misma etiqueta de versión. Enlaza la instalación base si los componentes nativos siguen siendo compatibles. El actualizador requiere el SHA-256 que devuelve GitHub y solo instala el cliente ARM, la interfaz y el lanzador. Conserva los componentes PDF y FBInk existentes. Si cambian las dependencias nativas, utiliza el paquete completo por USB. Las copias anteriores quedan en bookorbit/.previous-*.
 
 Para probar el paquete en un directorio temporal, ejecuta desde backend el test TestUpdate con BOOKORBIT_TEST_UPDATE apuntando al ZIP. BOOKORBIT_TEST_EPUB permite pasar una ruta local al test TestLocalEPUBSample sin incluir el libro en el repositorio.
 
