@@ -24,10 +24,20 @@ import (
 var embeddedCACerts []byte
 
 type BookOrbitClient struct {
-	cfgStore *ConfigStore
-	http     *http.Client
-	dlHttp   *http.Client
-	authMu   sync.Mutex
+	cfgStore   *ConfigStore
+	http       *http.Client
+	dlHttp     *http.Client
+	authMu     sync.Mutex
+	refreshing *sessionRefresh
+}
+
+// Parallel cover, catalog and sync requests may all receive a 401 at wake.
+// Share the failed attempt too, without caching an error for later retries.
+type sessionRefresh struct {
+	epoch   uint64
+	binding string
+	done    chan struct{}
+	err     error
 }
 
 func NewBookOrbitClient(cfgStore *ConfigStore) *BookOrbitClient {
@@ -202,19 +212,48 @@ var errRefreshUnavailable = errors.New("no se pudo renovar la sesión con el ser
 
 func (c *BookOrbitClient) tryRefreshToken(expected Config) (Config, error) {
 	c.authMu.Lock()
-	defer c.authMu.Unlock()
-
 	cfg := c.cfgStore.Get()
-	// A failed request must never refresh or retry under a newly selected account.
 	if !cfg.sameAuthSession(expected) || cfg.AuthMode == "apikey" {
+		c.authMu.Unlock()
 		return Config{}, errSessionRejected
 	}
 	if cfg.AccessToken != "" && cfg.AccessToken != expected.AccessToken {
+		c.authMu.Unlock()
 		return cfg, nil
 	}
 	if cfg.RefreshToken == "" || cfg.ServerURL == "" {
+		c.authMu.Unlock()
 		return Config{}, errSessionRejected
 	}
+	binding := cfg.authBinding()
+	if pending := c.refreshing; pending != nil && pending.epoch == cfg.AuthEpoch && pending.binding == binding {
+		c.authMu.Unlock()
+		<-pending.done
+		if pending.err != nil {
+			return Config{}, pending.err
+		}
+		current := c.cfgStore.Get()
+		if !current.sameAuthSession(expected) || current.AccessToken == "" {
+			return Config{}, errSessionRejected
+		}
+		return current, nil
+	}
+	attempt := &sessionRefresh{epoch: cfg.AuthEpoch, binding: binding, done: make(chan struct{})}
+	c.refreshing = attempt
+	c.authMu.Unlock()
+
+	fresh, err := c.refreshToken(cfg)
+	c.authMu.Lock()
+	attempt.err = err
+	if c.refreshing == attempt {
+		c.refreshing = nil
+	}
+	close(attempt.done)
+	c.authMu.Unlock()
+	return fresh, err
+}
+
+func (c *BookOrbitClient) refreshToken(cfg Config) (Config, error) {
 	// RefreshDto strictly accepts only { "refreshToken": "..." }
 	body, _ := json.Marshal(map[string]string{
 		"refreshToken": cfg.RefreshToken,

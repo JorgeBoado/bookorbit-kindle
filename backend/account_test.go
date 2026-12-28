@@ -1,13 +1,22 @@
 package main
 
 import (
+	"context"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func requestJSON(handler http.HandlerFunc, method, path, body string) *httptest.ResponseRecorder {
@@ -80,5 +89,142 @@ func TestFailedPreferenceWritePreservesReader(t *testing.T) {
 	}
 	if err := store.UpdateReader(ReaderPrefs{FontSize: 55}); err == nil || store.Get() != before {
 		t.Fatal("failed preference write published to memory")
+	}
+}
+
+func TestConcurrentRefreshSharesFailureAndCanRetry(t *testing.T) {
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-release
+			w.WriteHeader(503)
+			return
+		}
+		fmt.Fprint(w, `{"accessToken":"new","refreshToken":"second"}`)
+	})
+	cfg := s.cfg.Get()
+	cfg.APIKey, cfg.AuthMode, cfg.AccessToken, cfg.RefreshToken = "", "password", "old", "first"
+	cfg.verifyProgressOwner(3)
+	if err := s.cfg.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	const clients = 12
+	results := make(chan error, clients)
+	refresh := func() { _, err := s.client.tryRefreshToken(cfg); results <- err }
+	go refresh()
+	<-started
+	var ready sync.WaitGroup
+	ready.Add(clients - 1)
+	for i := 1; i < clients; i++ {
+		go func() { ready.Done(); refresh() }()
+	}
+	ready.Wait()
+	// Hold the simulated request until all consumers have had a chance to join.
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	for i := 0; i < clients; i++ {
+		if err := <-results; !errors.Is(err, errRefreshUnavailable) {
+			t.Errorf("different refresh result: %v", err)
+		}
+	}
+	if calls.Load() != 1 || s.cfg.Get() != cfg {
+		t.Fatal("failed renewal retried in parallel or changed credentials")
+	}
+	fresh, err := s.client.tryRefreshToken(cfg)
+	if err != nil || calls.Load() != 2 || fresh.AccessToken != "new" || fresh.progressScope() != cfg.progressScope() {
+		t.Fatalf("independent retry failed: %v", err)
+	}
+}
+
+func TestRefreshDoesNotBlockOrReinstatePreviousAccount(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), "first") {
+			close(started)
+			<-release
+			fmt.Fprint(w, `{"accessToken":"obsolete","refreshToken":"old"}`)
+			return
+		}
+		fmt.Fprint(w, `{"accessToken":"new","refreshToken":"third"}`)
+	})
+	before := s.cfg.Get()
+	before.APIKey, before.AuthMode, before.AccessToken, before.RefreshToken = "", "password", "A", "first"
+	before.verifyProgressOwner(3)
+	if err := s.cfg.Save(before); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := s.client.tryRefreshToken(before); done <- err }()
+	<-started
+	next := before
+	next.clearAuth()
+	next.AccessToken, next.RefreshToken = "B", "second"
+	next.verifyProgressOwner(4)
+	if err := s.cfg.Save(next); err != nil {
+		close(release)
+		t.Fatal(err)
+	}
+	current := make(chan error, 1)
+	go func() { _, err := s.client.tryRefreshToken(next); current <- err }()
+	select {
+	case err := <-current:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("new account queued behind obsolete network request")
+	}
+	close(release)
+	if !errors.Is(<-done, errSessionRejected) {
+		t.Fatal("old session should be obsolete")
+	}
+	after := s.cfg.Get()
+	if after.AccessToken != "new" || after.RefreshToken != "third" || after.progressScope() != next.progressScope() {
+		t.Fatal("older credentials returned")
+	}
+}
+
+func TestAccountErrorsExplainTransportWithoutEchoingTheRequest(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+		code int
+	}{
+		{&url.Error{Op: "Get", URL: "https://private.example", Err: &net.DNSError{Name: "private.example", IsNotFound: true}}, "localizar", 502},
+		{&url.Error{Op: "Get", URL: "https://private.example", Err: context.DeadlineExceeded}, "demasiado", 502},
+		{&url.Error{Op: "Get", URL: "https://private.example", Err: x509.CertificateInvalidError{Cert: &x509.Certificate{}, Reason: x509.Expired}}, "reloj", 502},
+		{&url.Error{Op: "Get", URL: "https://private.example", Err: x509.UnknownAuthorityError{}}, "HTTPS", 502},
+		{errors.New("HTTP 403: <body>private</body>"), "denegado", 403},
+		{errors.New("HTTP 503: private"), "HTTP 503", 502},
+		{errSessionRejected, "HTTP 401", 401},
+	} {
+		w := httptest.NewRecorder()
+		writeAccountError(w, tc.err)
+		if w.Code != tc.code || !strings.Contains(w.Body.String(), tc.want) || strings.Contains(w.Body.String(), "private") {
+			t.Errorf("unexpected %d %s", w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestSessionWithoutRefreshIsVisible(t *testing.T) {
+	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/auth/login" {
+			fmt.Fprint(w, `{"accessToken":"private-token"}`)
+			return
+		}
+		fmt.Fprint(w, `{"id":2,"username":"reader"}`)
+	})
+	s.lockscreen = NewLockscreenManager(s.cfg, s.client, s.state.dataDir, "")
+	for _, w := range []*httptest.ResponseRecorder{
+		requestJSON(s.handleLogin, "POST", "/api/login", `{"username":"reader","password":"sample"}`),
+		requestJSON(s.handleConfig, "GET", "/api/config", ""),
+		requestJSON(s.handleConfig, "POST", "/api/config", `{"testAuth":true}`),
+	} {
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"hasRefreshToken":false`) || strings.Contains(w.Body.String(), "private-token") {
+			t.Errorf("incorrect session flags: %s", w.Body.String())
+		}
 	}
 }

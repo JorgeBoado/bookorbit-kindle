@@ -1056,9 +1056,13 @@
       appState.config = cfg;
       var mode = cfg.authMode || "password";
       var connected = cfg.hasApiKey || cfg.hasToken;
+      var renewalNotice = "Faltan datos para renovar la sesión al caducar. Vuelve a iniciar sesión.";
       var connText = connected
         ? ("✓ Sesión guardada en " + esc(cfg.serverUrl) + (cfg.username ? " (@" + esc(cfg.username) + ")" : ""))
         : "Sin sesión iniciada. Introduce tu servidor y credenciales de BookOrbit.";
+      if (mode === "password" && cfg.hasToken && !cfg.hasApiKey && cfg.hasRefreshToken === false) {
+        connText += " · " + renewalNotice;
+      }
 
       content.innerHTML =
         (connected ? '<div id="settings-menu" class="paper">'+
@@ -1170,7 +1174,10 @@
             return;
           }
           if (checkOnly) {
-            if (current) $("cfg-status").textContent = "Conexión verificada con " + cfg.serverUrl;
+            if (current) {
+              var missing = mode === "password" && !cfg.hasApiKey && res.hasRefreshToken === false;
+              $("cfg-status").textContent = "Conexión verificada con " + cfg.serverUrl + (missing ? " · " + renewalNotice : "");
+            }
             return;
           }
           resetAccountView();
@@ -1178,7 +1185,8 @@
             showToast("Sesión cerrada");
             renderSettingsView();
           } else {
-            showToast("Conectado como @" + (res.user && res.user.username || "usuario"));
+            if (path === "/api/login" && res.hasRefreshToken === false) showToast(renewalNotice, 7000);
+            else showToast("Conectado como @" + (res.user && res.user.username || "usuario"));
             setActiveTab("home");
           }
         });

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -187,15 +190,16 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
 		cfg := s.cfg.Get()
 		writeJSON(w, 200, map[string]any{
-			"version":     kindleVersion,
-			"serverUrl":   cfg.ServerURL,
-			"authMode":    cfg.AuthMode,
-			"username":    cfg.Username,
-			"deviceLabel": cfg.DeviceLabel,
-			"hasApiKey":   cfg.APIKey != "",
-			"hasToken":    cfg.AccessToken != "" || cfg.RefreshToken != "",
-			"reader":      cfg.Reader,
-			"lockscreen":  s.lockscreen.Status(),
+			"version":         kindleVersion,
+			"serverUrl":       cfg.ServerURL,
+			"authMode":        cfg.AuthMode,
+			"username":        cfg.Username,
+			"deviceLabel":     cfg.DeviceLabel,
+			"hasApiKey":       cfg.APIKey != "",
+			"hasToken":        cfg.AccessToken != "" || cfg.RefreshToken != "",
+			"hasRefreshToken": cfg.RefreshToken != "",
+			"reader":          cfg.Reader,
+			"lockscreen":      s.lockscreen.Status(),
 		})
 		return
 	}
@@ -290,7 +294,7 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if me != nil {
 		go s.flushDirtyProgress()
-		writeJSON(w, 200, map[string]any{"ok": true, "user": me})
+		writeJSON(w, 200, map[string]any{"ok": true, "user": me, "hasRefreshToken": s.cfg.Get().RefreshToken != ""})
 		return
 	}
 
@@ -312,13 +316,36 @@ func (s *Server) rememberProgressOwner(me *AuthMeResponse) error {
 
 func writeAccountError(w http.ResponseWriter, err error) {
 	code := http.StatusBadGateway
-	if errors.Is(err, errSessionRejected) {
+	msg := err.Error()
+	var cert x509.CertificateInvalidError
+	var authority x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var dns *net.DNSError
+	var remote *url.Error
+	switch {
+	case errors.Is(err, errSessionRejected):
 		code = http.StatusUnauthorized
-	}
-	if strings.HasPrefix(err.Error(), "HTTP 403:") {
+	case strings.HasPrefix(msg, "HTTP 403:"):
 		code = http.StatusForbidden
+		msg = "HTTP 403: el servidor ha denegado el acceso a la cuenta"
+	case strings.HasPrefix(msg, "HTTP "):
+		// Avoid echoing the reverse proxy's response body into the settings screen.
+		if prefix, _, ok := strings.Cut(msg, ":"); ok {
+			msg = prefix + " al comprobar la cuenta"
+		}
+	case errors.As(err, &cert) && cert.Reason == x509.Expired:
+		msg = "Certificado fuera de fecha. Comprueba el reloj del Kindle y la fecha del certificado del servidor."
+	case errors.As(err, &authority), errors.As(err, &hostname), errors.As(err, &cert):
+		msg = "No se pudo verificar el certificado HTTPS. Revisa la dirección y el certificado del servidor."
+	case errors.As(err, &dns):
+		msg = "No se pudo localizar el servidor. Revisa el nombre y la conexión Wi-Fi."
+	case errors.As(err, &remote):
+		msg = "No se pudo conectar al servidor. Revisa la dirección, el puerto y la conexión Wi-Fi."
+		if remote.Timeout() {
+			msg = "El servidor tardó demasiado en responder. Comprueba el Wi-Fi y vuelve a intentarlo."
+		}
 	}
-	writeErr(w, code, err.Error())
+	writeErr(w, code, msg)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
@@ -351,7 +378,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	// Kick off pending sync flush in background.
 	go s.flushDirtyProgress()
-	writeJSON(w, 200, map[string]any{"ok": true, "user": me})
+	writeJSON(w, 200, map[string]any{"ok": true, "user": me, "hasRefreshToken": s.cfg.Get().RefreshToken != ""})
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
