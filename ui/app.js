@@ -142,11 +142,17 @@
     }
     xhr.onreadystatechange = function () {
       if (xhr.readyState !== 4) return;
+      if (!xhr.status) { cb("No se pudo conectar con bookorbitd local"); return; }
       var data = null;
       try {
-        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+        data = xhr.status === 204 ? {} : JSON.parse(xhr.responseText);
       } catch (e) {
-        data = { error: "Respuesta inválida del servidor local" };
+        cb("Respuesta inválida del servidor local");
+        return;
+      }
+      if (!data || typeof data !== "object") {
+        cb("Respuesta incompleta del servidor local");
+        return;
       }
       if (xhr.status >= 200 && xhr.status < 300) {
         cb(null, data);
@@ -1508,7 +1514,8 @@
   function requestMarks(mark, sync) {
     if (!reading) return;
     var owner = reading, serial = ++owner.serial;
-    var url = "/api/marks?fileId=" + owner.book.fileId;
+    var url = "/api/marks?fileId=" + owner.book.fileId + "&bookId=" + owner.book.id +
+      "&scope=" + encodeURIComponent(owner.book.scope || "");
     if (sync) url += "&sync=1" + (mark ? "" : "&onlySync=1");
     apiReq(mark || sync ? "POST" : "GET", url, mark, function (err, data) {
       if (reading !== owner || serial !== owner.serial) return;
@@ -1566,7 +1573,7 @@
     items.forEach(function (item) {
       var btn = document.createElement("button");
       btn.className = "toc-item";
-      btn.textContent = (!choose && !item.id ? "Local · " : "") + (item.text || item.title).slice(0, 180);
+      btn.textContent = (!choose && !item.id ? "Local · " : "") + (item.text || item.title || (pdf ? "Página " + (item.pageIndex + 1) : "Marcador")).slice(0, 180);
       btn.onclick = function () {
         if (choose) requestMarks(item, true);
         else jumpToMark(item);

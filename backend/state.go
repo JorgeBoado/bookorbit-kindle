@@ -11,6 +11,7 @@ import (
 )
 
 type LocalBook struct {
+	LinkedLegacy  bool      `json:"linkedLegacy,omitempty"`
 	ProgressScope string    `json:"progressScope,omitempty"`
 	BookID        int       `json:"bookId"`
 	FileID        int       `json:"fileId"`
@@ -368,6 +369,7 @@ func (s *StateStore) AdoptLegacyProgress(fileID int, path, scope string) error {
 	}
 	scopedBook := *book
 	scopedBook.ProgressScope = scope
+	scopedBook.LinkedLegacy = true
 	s.state.Books[key] = &scopedBook
 	if old := s.state.Progress[key]; old != nil {
 		scopedProgress := *old

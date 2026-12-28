@@ -198,6 +198,10 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 405, "method not allowed")
 		return
 	}
+	if s.cfg.loadErr != nil {
+		writeErr(w, 500, s.cfg.loadErr.Error())
+		return
+	}
 	var req struct {
 		ServerURL   *string      `json:"serverUrl"`
 		AuthMode    *string      `json:"authMode"`
@@ -312,6 +316,10 @@ func writeAccountError(w http.ResponseWriter, err error) {
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		writeErr(w, 405, "method not allowed")
+		return
+	}
+	if s.cfg.loadErr != nil {
+		writeErr(w, 500, s.cfg.loadErr.Error())
 		return
 	}
 	var req struct {

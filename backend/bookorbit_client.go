@@ -349,7 +349,8 @@ func (c *BookOrbitClient) doJSON(method, path string, reqBody any, out any) erro
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	const maxJSON = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxJSON+1))
 	if err != nil {
 		return err
 	}
@@ -360,7 +361,19 @@ func (c *BookOrbitClient) doJSON(method, path string, reqBody any, out any) erro
 		}
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 	}
-	if out != nil && len(raw) > 0 {
+	if len(raw) > maxJSON {
+		return errors.New("respuesta de BookOrbit demasiado grande")
+	}
+	if out != nil {
+		raw = bytes.TrimSpace(raw)
+		if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+			// Status changes and request actions may intentionally return 204.
+			_, action := out.(*json.RawMessage)
+			if resp.StatusCode == http.StatusNoContent && (method == "PATCH" || action && method == "POST") {
+				return nil
+			}
+			return errors.New("respuesta vacía de BookOrbit")
+		}
 		if err := json.Unmarshal(raw, out); err != nil {
 			return fmt.Errorf("json decode error: %w", err)
 		}
@@ -536,22 +549,30 @@ func (c *BookOrbitClient) QueryBooks(q string, sortField, sortDir string, page, 
 	} else if libraryID > 0 {
 		path = fmt.Sprintf("/api/v1/libraries/%d/books", libraryID)
 	}
+	session := c.cfgStore.Get()
 	var res BooksPage
 	if err := c.doJSON("POST", path, body, &res); err != nil {
 		// Only drop the filter when the server rejects the schema.
 		switch {
 		case strings.HasPrefix(err.Error(), "HTTP 400:"), strings.HasPrefix(err.Error(), "HTTP 422:"):
 			delete(body, "filter")
-		case strings.HasPrefix(err.Error(), "HTTP 401:"):
+		case strings.HasPrefix(err.Error(), "HTTP 4"):
 			return nil, err
 		default:
 			// The first request after wake may hit a stale Wi-Fi connection.
 			c.http.CloseIdleConnections()
 			time.Sleep(650 * time.Millisecond)
 		}
+		if !session.sameAuthSession(c.cfgStore.Get()) {
+			return nil, errors.New("cambió la cuenta durante la consulta")
+		}
+		res = BooksPage{}
 		if err2 := c.doJSON("POST", path, body, &res); err2 != nil {
 			return nil, err2
 		}
+	}
+	if res.Items == nil || res.Total < 0 {
+		return nil, errors.New("catálogo incompleto")
 	}
 	return &res, nil
 }
@@ -585,6 +606,9 @@ func (c *BookOrbitClient) GetReadingProgress(fileID int) (*ReadingProgressEntry,
 	var resp ReadingProgressListResp
 	if err := c.doJSON("GET", fmt.Sprintf("/api/v1/reading-progress?fileId=%d", fileID), nil, &resp); err != nil {
 		return nil, err
+	}
+	if resp.Items == nil {
+		return nil, errors.New("respuesta de progreso incompleta")
 	}
 	if len(resp.Items) == 0 {
 		return nil, nil

@@ -96,3 +96,20 @@ for (const format of ["epub","pdf"]) {
   assert.equal(requests.length,0,"opening and immediately closing must not overwrite remote progress");
 }
 console.log("Unchanged EPUB and PDF positions survive closing during sync");
+
+const transport = { window: {location:{protocol:"file:"}}, document: {}, XMLHttpRequest: function () {
+  transport.xhr = this;
+  this.open = this.send = this.setRequestHeader = function(){};
+} };
+vm.runInNewContext(source.replace(init, "globalThis.send = apiReq;"),transport);
+for (const [status,responseText,error] of [[0,"",true],[200,"",true],[200,"null",true],[200,"<html>",true],[200,"{}",false],[204,"",false]]) {
+  const calls = [];
+  transport.send("GET","/api/test",null,(err,data)=>calls.push({err,data}));
+  const xhr = transport.xhr;
+  Object.assign(xhr,{status,responseText,readyState:4});
+  xhr.onreadystatechange();
+  xhr.onerror();
+  assert.equal(calls.length,1);
+  assert.equal(!!calls[0].err,error);
+}
+console.log("Incomplete local API responses fail once and never report success");
