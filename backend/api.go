@@ -1047,9 +1047,38 @@ func (entry ReadingProgressEntry) textTime() time.Time {
 	return time.Time{}
 }
 
-func (entry ReadingProgressEntry) hasPosition() bool {
-	return entry.Percentage > 0 || entry.Text.Page != nil && *entry.Text.Page > 0 ||
-		entry.Text.CFI != nil && *entry.Text.CFI != ""
+func (entry ReadingProgressEntry) hasPosition(format string, totalPages int) bool {
+	if entry.Percentage < 0 || entry.Percentage > 100 {
+		return false
+	}
+	if page := entry.Text.Page; page != nil {
+		if *page < 0 || (totalPages > 0 && *page > totalPages) {
+			return false
+		}
+		if *page > 0 && format != "epub" {
+			return true
+		}
+	}
+	if entry.Percentage > 0 {
+		return true
+	}
+	if format != "pdf" && entry.Text.CFI != nil {
+		_, ok := ParseSpineFromCFI(*entry.Text.CFI)
+		return ok
+	}
+	return false
+}
+
+func (lp *LocalProgress) resolvePDF(pageCount int) {
+	lp.TotalPages = pageCount
+	if lp.Page <= 0 && lp.Percentage > 0 && pageCount > 0 {
+		lp.Page = max(1, min(pageCount, int(math.Round(lp.Percentage/100.0*float64(pageCount)))))
+	}
+}
+
+func (lp *LocalProgress) resolveEPUB(ep *openedEpub) {
+	lp.ChapterIndex, lp.ChapterFrac = ep.ResolvePosition(lp.CFI, lp.Percentage)
+	lp.ResolveEPUB = false
 }
 
 func (s *Server) applyRemoteToLocal(lb *LocalBook, remote *ReadingProgressEntry) *LocalProgress {
@@ -1074,24 +1103,15 @@ func (s *Server) applyRemoteToLocal(lb *LocalBook, remote *ReadingProgressEntry)
 		lp.Page = *remote.Text.Page
 	}
 	if lb.Format == "epub" {
-		if ep, err := s.epub.Open(lb.FileID, lb.FilePath); err == nil {
-			idx, frac := ep.ResolvePosition(lp.CFI, lp.Percentage)
-			lp.ChapterIndex = idx
-			lp.ChapterFrac = frac
-		}
-	} else if lb.Format == "pdf" {
-		if meta, err := s.pdf.GetMeta(lb.FileID, lb.FilePath); err == nil {
-			lp.TotalPages = meta.PageCount
-			if lp.Page <= 0 && lp.Percentage > 0 {
-				p := int(math.Round(lp.Percentage / 100.0 * float64(meta.PageCount)))
-				if p < 1 {
-					p = 1
-				}
-				if p > meta.PageCount {
-					p = meta.PageCount
-				}
-				lp.Page = p
+		lp.ResolveEPUB = true
+		if s.epub != nil && lb.FilePath != "" {
+			if ep, err := s.epub.Open(lb.FileID, lb.FilePath); err == nil {
+				lp.resolveEPUB(ep)
 			}
+		}
+	} else if lb.Format == "pdf" && s.pdf != nil && lb.FilePath != "" {
+		if meta, err := s.pdf.GetMeta(lb.FileID, lb.FilePath); err == nil {
+			lp.resolvePDF(meta.PageCount)
 		}
 	}
 	return lp
@@ -1161,7 +1181,11 @@ func (s *Server) handleSyncBook(w http.ResponseWriter, r *http.Request, fileID i
 	}
 
 	// Check if remote has meaningful progress newer than local
-	if remote != nil && remote.hasPosition() {
+	knownPages := 0
+	if local != nil {
+		knownPages = local.TotalPages
+	}
+	if remote != nil && remote.hasPosition(lb.Format, knownPages) {
 		if !hasLocal || remoteTime.After(localTime) {
 			merged := s.applyRemoteToLocal(lb, remote)
 			applied, err := s.state.ReplaceProgressIfCurrent(local, merged)
@@ -1245,14 +1269,22 @@ func (s *Server) applyProgressResult(sent *LocalProgress, result ReadingProgress
 		done.LastSyncedAt = time.Now().UTC().Format(time.RFC3339)
 		return s.state.ReplaceProgressIfCurrent(sent, &done)
 	case "superseded":
-		if result.Progress.FileID != sent.FileID || !result.Progress.hasPosition() {
+		if result.Progress.FileID != sent.FileID || !result.Progress.hasPosition(sent.Format, sent.TotalPages) {
 			return false, errors.New("BookOrbit no devolvió una posición de lectura válida")
 		}
 		lb, ok := s.state.GetLocalBook(sent.FileID)
+		// The user may remove the download while offline. The scoped row still
+		// owns its position, even if a different account now uses this file ID.
 		if !ok || lb.ProgressScope != sent.ProgressScope {
-			return false, fmt.Errorf("no se pudo recuperar el progreso remoto del archivo %d", sent.FileID)
+			lb = &LocalBook{FileID: sent.FileID, BookID: sent.BookID, ProgressScope: sent.ProgressScope, Format: sent.Format}
+		} else if lb.BookID != 0 && sent.BookID != 0 && lb.BookID != sent.BookID || lb.Format != "" && sent.Format != "" && lb.Format != sent.Format {
+			return false, errors.New("la descarga ha cambiado durante la sincronización")
 		}
-		return s.state.ReplaceProgressIfCurrent(sent, s.applyRemoteToLocal(lb, &result.Progress))
+		remote := s.applyRemoteToLocal(lb, &result.Progress)
+		if sent.Format == "pdf" && remote.TotalPages == 0 {
+			remote.resolvePDF(sent.TotalPages)
+		}
+		return s.state.ReplaceProgressIfCurrent(sent, remote)
 	default:
 		return false, fmt.Errorf("BookOrbit no confirmó el progreso del archivo %d (estado: %q)", sent.FileID, result.Status)
 	}
@@ -1294,11 +1326,11 @@ func (s *Server) flushDirtyProgress() (int, error) {
 	var errs []error
 	for len(dirty) > 0 {
 		size := min(len(dirty), maxWrites)
-		n, err := s.flushProgressBatch(scope, dirty[:size])
+		n, stop, err := s.flushProgressBatch(scope, dirty[:size])
 		total += n
 		if err != nil {
 			errs = append(errs, err)
-			if n == 0 {
+			if stop {
 				break
 			}
 		}
@@ -1307,11 +1339,13 @@ func (s *Server) flushDirtyProgress() (int, error) {
 	return total, errors.Join(errs...)
 }
 
-func (s *Server) flushProgressBatch(scope string, dirty []*LocalProgress) (int, error) {
+// A transport or account failure stops the queue. An item without a
+// confirmation stays pending but must not block later, unrelated books.
+func (s *Server) flushProgressBatch(scope string, dirty []*LocalProgress) (int, bool, error) {
 	s.syncWriteMu.Lock()
 	defer s.syncWriteMu.Unlock()
 	if scope == "" || s.cfg.Get().progressScope() != scope {
-		return 0, errors.New("cambió la cuenta de lectura")
+		return 0, true, errors.New("cambió la cuenta de lectura")
 	}
 	writes := make([]ReadingProgressWrite, 0, len(dirty))
 	sent := make(map[int]*LocalProgress)
@@ -1324,11 +1358,11 @@ func (s *Server) flushProgressBatch(scope string, dirty []*LocalProgress) (int, 
 		sent[lp.FileID] = lp
 	}
 	if len(writes) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 	resp, err := s.client.PutReadingProgress(writes)
 	if err != nil {
-		return 0, err
+		return 0, true, err
 	}
 	n := 0
 	var errs []error
@@ -1352,7 +1386,7 @@ func (s *Server) flushProgressBatch(scope string, dirty []*LocalProgress) (int, 
 			n++
 		}
 	}
-	return n, errors.Join(errs...)
+	return n, false, errors.Join(errs...)
 }
 
 func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
@@ -1369,6 +1403,13 @@ func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "fileId requerido")
 		return
 	}
+	if req.Percentage < 0 || req.Percentage > 100 || req.ChapterIndex < 0 ||
+		req.ChapterFrac < 0 || req.ChapterFrac > 1 || req.TotalPages < 0 || req.Page < 0 ||
+		(req.Format == "pdf" && req.Page == 0) || (req.TotalPages > 0 && req.Page > req.TotalPages) {
+		writeErr(w, 400, "posición de lectura inválida")
+		return
+	}
+	req.ResolveEPUB = false
 	req.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	req.Dirty = true
 	if err := s.state.SaveBookProgress(&req); err != nil {
@@ -1527,7 +1568,10 @@ func (s *Server) handleLocalBookRoutes(w http.ResponseWriter, r *http.Request) {
 		}
 		switch action {
 		case "meta":
-			prog, _ := s.state.GetProgress(fileID)
+			prog, _ := s.state.GetScopedProgress(lb.ProgressScope, fileID)
+			if prog != nil && prog.ResolveEPUB {
+				prog.resolveEPUB(ep)
+			}
 			writeJSON(w, 200, map[string]any{
 				"book":     lb,
 				"meta":     ep.meta,
@@ -1574,7 +1618,10 @@ func (s *Server) handleLocalBookRoutes(w http.ResponseWriter, r *http.Request) {
 				writeErr(w, 500, err.Error())
 				return
 			}
-			prog, _ := s.state.GetProgress(fileID)
+			prog, _ := s.state.GetScopedProgress(lb.ProgressScope, fileID)
+			if prog != nil {
+				prog.resolvePDF(meta.PageCount)
+			}
 			writeJSON(w, 200, map[string]any{
 				"book":     lb,
 				"meta":     meta,

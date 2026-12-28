@@ -328,3 +328,102 @@ func TestSyncUsesTextTimestampAndFileID(t *testing.T) {
 		})
 	}
 }
+
+func TestSupersededAfterRemovingCopy(t *testing.T) {
+	s := fakeSyncServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"results":[{"fileId":11,"status":"superseded","progress":{"fileId":11,"percentage":75,"text":{"cfi":"epubcfi(/6/8[end]!/4/2/1:2)"}}}]}`)
+	})
+	s.epub = NewEpubManager()
+	defer s.epub.Evict(11)
+	scope := s.cfg.Get().progressScope()
+	lb := &LocalBook{FileID: 11, BookID: 1, Format: "epub", FilePath: writeTestEPUB(t, exampleRefs), ProgressScope: scope}
+	if err := s.state.PutLocalBook(lb); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.state.SaveBookProgress(&LocalProgress{FileID: 11, BookID: 1, Percentage: 10, Dirty: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.state.DeleteLocalBook(11); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.flushDirtyProgress(); err != nil || n != 1 {
+		t.Fatalf("sync %d %v", n, err)
+	}
+	if _, ok := s.state.GetLocalBook(11); ok {
+		t.Fatal("resurrected removed book")
+	}
+	p, ok := s.state.GetScopedProgress(scope, 11)
+	if !ok || p.Dirty || p.Percentage != 75 || !p.ResolveEPUB {
+		t.Fatalf("pending after confirmed response: %+v", p)
+	}
+	// Recover the actual chapter when the file becomes available again.
+	lb.FilePath = writeTestEPUB(t, exampleRefs)
+	if err := s.state.PutLocalBook(lb); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.handleLocalBookRoutes(w, httptest.NewRequest("GET", "/api/local/11/epub/meta", nil))
+	var data struct{ Progress LocalProgress }
+	if json.Unmarshal(w.Body.Bytes(), &data) != nil || data.Progress.ChapterIndex != 1 || data.Progress.ChapterFrac != 0.5 || data.Progress.ResolveEPUB {
+		t.Fatalf("wrong restored position: %s", w.Body.String())
+	}
+}
+
+func TestPartialRejectionDoesNotBlockLaterBatches(t *testing.T) {
+	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		var batch ReadingProgressWriteReq
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			t.Error(err)
+			return
+		}
+		resp := ReadingProgressWriteResp{}
+		for _, write := range batch.Writes {
+			status := "rejected"
+			if write.FileID > 25 {
+				status = "saved"
+			}
+			resp.Results = append(resp.Results, ReadingProgressWriteResult{FileID: write.FileID, Status: status})
+		}
+		json.NewEncoder(w).Encode(resp)
+	})
+	scope := s.cfg.Get().progressScope()
+	for i := 1; i <= 27; i++ {
+		if err := s.state.SaveProgress(&LocalProgress{ProgressScope: scope, FileID: i, Dirty: true, Page: 2}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := s.flushDirtyProgress()
+	if err == nil || n != 2 || len(s.state.DirtyProgressList(scope)) != 25 {
+		t.Fatalf("synced %d, err %v", n, err)
+	}
+}
+
+func TestInvalidPositionsDoNotOverwriteReading(t *testing.T) {
+	s := fakeSyncServer(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(500) })
+	saveTestPage(s, 7, "/api/sync/progress?sync=0")
+	before, _ := s.state.GetProgress(11)
+	for _, change := range []func(*LocalProgress){
+		func(p *LocalProgress) { p.Percentage = 100.1 },
+		func(p *LocalProgress) { p.ChapterFrac = -0.1 },
+		func(p *LocalProgress) { p.Page = 0 },
+		func(p *LocalProgress) { p.TotalPages = 6 },
+	} {
+		p := *before
+		change(&p)
+		body, _ := json.Marshal(p)
+		w := httptest.NewRecorder()
+		s.handleSaveProgress(w, httptest.NewRequest("POST", "/api/sync/progress?sync=0", bytes.NewReader(body)))
+		if w.Code != 400 {
+			t.Fatalf("accepted invalid position: %s", body)
+		}
+	}
+	for _, page := range []int{-3, 200} {
+		entry := ReadingProgressEntry{FileID: 11, Percentage: 16, Text: ReadingTextPos{Page: &page}}
+		if entry.hasPosition("pdf", 100) {
+			t.Fatalf("invalid server page %d", page)
+		}
+	}
+	if after, _ := s.state.GetProgress(11); *after != *before {
+		t.Fatalf("position was changed: %+v", after)
+	}
+}

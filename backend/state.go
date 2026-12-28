@@ -31,6 +31,7 @@ type LocalBook struct {
 }
 
 type LocalProgress struct {
+	ResolveEPUB   bool    `json:"resolveEpub,omitempty"` // The copy was removed before its server position arrived.
 	ProgressScope string  `json:"progressScope,omitempty"`
 	BookID        int     `json:"bookId"`
 	FileID        int     `json:"fileId"`
