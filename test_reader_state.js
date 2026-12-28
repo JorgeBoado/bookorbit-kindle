@@ -11,8 +11,8 @@ const transport = { window: {location:{protocol:"file:"}}, document: {}, XMLHttp
 vm.runInNewContext(source.replace(init, "globalThis.send = apiReq;"),transport);
 for (const [status,responseText,error] of [[0,"",true],[200,"",true],[200,"null",true],[200,"<html>",true],[200,"{}",false],[204,"",false]]) {
   const calls = [];
-  transport.send("GET","/api/test",null,(err,data)=>calls.push({err,data}));
-  const xhr = transport.xhr;
+  const xhr = transport.send("GET","/api/test",null,(err,data)=>calls.push({err,data}));
+  assert.equal(xhr,transport.xhr);
   Object.assign(xhr,{status,responseText,readyState:4});
   xhr.onreadystatechange();
   xhr.onerror();

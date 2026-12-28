@@ -175,10 +175,17 @@
       cb("No se pudo conectar con bookorbitd local");
     };
     try {
-      xhr.send(body !== null && body !== undefined ? JSON.stringify(body) : null);
+      return sendRequest(xhr, body);
     } catch (e) {
       cb("No se pudo conectar con bookorbitd local");
+      return null;
     }
+  }
+
+  // Return the live request so the caller can cancel it on navigation.
+  function sendRequest(xhr, body) {
+    xhr.send(body !== null && body !== undefined ? JSON.stringify(body) : null);
+    return xhr;
   }
 
   function coverHtml(book) {
