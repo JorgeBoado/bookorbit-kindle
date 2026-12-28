@@ -82,6 +82,7 @@ type ReadStatusObj struct {
 }
 
 type BookCard struct {
+	CollectionIDs   []int          `json:"collectionIds,omitempty"`
 	Genres          []string       `json:"genres,omitempty"`
 	ID              int            `json:"id"`
 	LibraryID       int            `json:"libraryId,omitempty"`
@@ -577,12 +578,45 @@ func (c *BookOrbitClient) QueryBooks(q string, sortField, sortDir string, page, 
 	return &res, nil
 }
 
-func (c *BookOrbitClient) GetBookDetail(bookID int) (map[string]any, error) {
-	var res map[string]any
-	if err := c.doJSON("GET", fmt.Sprintf("/api/v1/books/%d", bookID), nil, &res); err != nil {
+// Detail endpoints return author records and coverSource, whereas catalog
+// cards use plain author names and hasCover. Accept both representations.
+func (c *BookOrbitClient) GetBookDetail(bookID int) (*BookCard, error) {
+	var detail struct {
+		BookCard
+		Authors     []json.RawMessage `json:"authors"`
+		CoverSource string
+		Collections []CollectionItem
+	}
+	if err := c.doJSON("GET", fmt.Sprintf("/api/v1/books/%d", bookID), nil, &detail); err != nil {
 		return nil, err
 	}
-	return res, nil
+	card := detail.BookCard
+	if card.ID <= 0 {
+		return nil, errors.New("ficha de libro incompleta")
+	}
+	card.HasCover = card.HasCover || detail.CoverSource != ""
+	for _, raw := range detail.Authors {
+		var name string
+		if json.Unmarshal(raw, &name) != nil {
+			var author struct{ Name string }
+			if err := json.Unmarshal(raw, &author); err != nil {
+				continue
+			}
+			name = author.Name
+		}
+		if name = strings.TrimSpace(name); name != "" {
+			card.Authors = append(card.Authors, name)
+		}
+	}
+	if detail.Collections != nil {
+		card.CollectionIDs = make([]int, 0, len(detail.Collections))
+		for _, c := range detail.Collections {
+			if c.ID > 0 {
+				card.CollectionIDs = append(card.CollectionIDs, c.ID)
+			}
+		}
+	}
+	return &card, nil
 }
 
 func (c *BookOrbitClient) SetBookStatus(bookID int, status string) (map[string]any, error) {
@@ -871,6 +905,9 @@ func PickReadableFile(files []BookFileRef, format string) *BookFileRef {
 	for i := range files {
 		f := &files[i]
 		fmtLower := strings.ToLower(strings.TrimSpace(f.Format))
+		if f.ID <= 0 {
+			continue
+		}
 		if f.Role != "" && f.Role != "primary" && f.Role != "content" {
 			continue
 		}

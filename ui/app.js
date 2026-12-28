@@ -29,7 +29,7 @@
     health: null,
     config: null,
     online: true,
-    viewMode: "grid", // "grid" (3x3=9/page) or "list" (8/page)
+    viewMode: "grid",
     libraries: [],
     heroList: [],
     heroIdx: 0,
@@ -290,6 +290,7 @@
     if (appState.readerMode) return;
     if (appState.tab === "library") loadLibrary();
     else if (appState.tab === "home") loadHome();
+    else if (appState.tab === "collections") loadCollections();
     else setActiveTab("home");
   }
 
@@ -605,7 +606,7 @@
 
       var cont = data.continueReading || [];
       var recent = data.recent || [];
-      if (data.online !== false) appState.libraries = data.libraries || [];
+      if (data.online !== false || data.libraries) appState.libraries = data.libraries || [];
       appState.heroList = cont;
       appState.heroIdx = 0;
       updateResumeButton();
@@ -647,7 +648,7 @@
 
       html +=
         '<div class="section-head">' +
-        '<div class="section-title">' + (data.online ? "Actividad reciente" : "Última consulta") + "</div>" +
+        '<div class="section-title">' + (data.online ? "Actividad reciente" : (data.downloadsCount ? "En tu Kindle" : "Última consulta")) + "</div>" +
         '<div class="section-right"><button id="home-see-all" class="link-btn">Descubrir</button></div>' +
         "</div>" +
         '<div class="grid-stage' + (cont.length === 0 ? " home-compact" : " home-row-1") + '" id="home-grid"></div>';
@@ -864,6 +865,7 @@
         content.innerHTML = '<div class="state-box"><h3>Sin conexión</h3><p>' + esc(err) + "</p></div>";
         return;
       }
+      setOfflineIndicator(data.online !== false, data.error);
       appState.collAll = data.items || [];
       appState.collPage = 0;
       renderCollectionsPage();
@@ -1368,6 +1370,10 @@
           if (res.book.description) {
             $("detail-desc").textContent = res.book.description;
           }
+          if (res.book.id === book.id) {
+            if (res.book.libraryId) book.libraryId = res.book.libraryId;
+            if (res.book.collectionIds) book.collectionIds = res.book.collectionIds;
+          }
         }
       });
     }
@@ -1401,7 +1407,8 @@
       primaryBtn.textContent = "Reintentar descarga";
       $("detail-dl-text").textContent = "Error: " + message;
     }
-    function ready() {
+    function ready(local) {
+      if (local && local.progressScope) book.scope = local.progressScope;
       book.downloaded = true;
       closeBookModal();
       openReader(book);
@@ -1415,7 +1422,7 @@
         } else {
           errors = 0;
           if (st.error) return fail(st.error);
-          if (st.done) return ready();
+          if (st.done) return ready(st.book);
           if (!st.active) return fail("Descarga interrumpida");
           var pct = st.percent || 0;
           $("detail-dl-fill").style.width = Math.max(5, pct) + "%";
@@ -1428,7 +1435,7 @@
     apiReq("POST", "/api/download", downloadPayload(book), function (err, res) {
       if (serial !== detailSerial) return;
       if (err) return fail(err);
-      if (res.alreadyDownloaded) return ready();
+      if (res.alreadyDownloaded) return ready(res.book);
       poll();
     });
   }
@@ -1437,12 +1444,14 @@
     return {
       scope: book.scope || "",
       bookId: book.id,
+      libraryId: book.libraryId || 0,
+      collectionIds: book.collectionIds || [],
       fileId: book.fileId,
       format: book.format,
       title: book.title,
       authors: book.authors || [],
       seriesName: book.seriesName || "",
-      seriesIndex: book.seriesIndex || null,
+      seriesIndex: book.seriesIndex == null ? null : book.seriesIndex,
       hasCover: !!book.hasCover
     };
   }
@@ -3094,7 +3103,7 @@
     scan(0);
   }
   function nextVolume(items,b){
-    if(!b.seriesName||b.seriesIndex==null)return null;
+    if(!items||!b.seriesName||b.seriesIndex==null)return null;
     return items.filter(function(item){return item.seriesName&&item.seriesName.toLowerCase()===b.seriesName.toLowerCase()&&Number(item.seriesIndex)===Number(b.seriesIndex)+1;})[0]||null;
   }
   function rankBooks(read,books,fav){

@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -89,5 +91,80 @@ func TestHomeAndCoverFollowAccount(t *testing.T) {
 	}
 	if cover() != "original-cover" {
 		t.Fatal("lost original cover")
+	}
+}
+
+func TestCatalogDetailsAndMembershipOffline(t *testing.T) {
+	var offline atomic.Bool
+	s := fakeSyncServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			w.WriteHeader(401)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/v1/books/5":
+			fmt.Fprint(w, `{"id":5,"title":"Libro","libraryId":8,"authors":[{"id":9,"name":"María"},"José"],"coverSource":"custom","collections":[{"id":6,"name":"Favoritos"}],"files":[{"id":11,"format":"epub","role":"primary"}]}`)
+		case "/api/v1/collections/6/books/query":
+			fmt.Fprint(w, `{"items":[{"id":9,"title":"Otro","authors":["José"],"files":[{"id":15,"format":"pdf","role":"primary"}]}],"total":1}`)
+		case "/api/v1/libraries":
+			fmt.Fprint(w, `[{"id":8,"name":"Popular"}]`)
+		case "/api/v1/collections":
+			fmt.Fprint(w, `[{"id":6,"name":"Favoritos","bookCount":2}]`)
+		default:
+			t.Error(r.URL.Path)
+			w.WriteHeader(404)
+		}
+	})
+	for _, b := range []*LocalBook{{BookID: 5, FileID: 11, Title: "Libro", Format: "epub"}, {BookID: 9, FileID: 15, Title: "Otro", Format: "pdf"}, {BookID: 10, FileID: 12, Title: "Sin grupo", Format: "pdf"}} {
+		b.ProgressScope = s.cfg.Get().progressScope()
+		b.FilePath = s.state.BookFilePath(b.BookID, b.FileID, b.Format)
+		if err := os.WriteFile(b.FilePath, []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.state.PutLocalBook(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := httptest.NewRecorder()
+	s.handleBookDetail(rec, httptest.NewRequest("GET", "/api/book/5", nil), 5)
+	var detail struct {
+		Book   EnrichedBook
+		Online bool
+	}
+	if json.Unmarshal(rec.Body.Bytes(), &detail) != nil || !detail.Online || !detail.Book.HasCover || strings.Join(detail.Book.Authors, "/") != "María/José" || detail.Book.LibraryID != 8 || !detail.Book.Downloaded {
+		t.Fatal(rec.Body)
+	}
+	members := requestJSON(s.handleLibrary, "GET", "/api/library?collectionId=6", "")
+	if members.Code != 200 {
+		t.Fatal(members.Body)
+	}
+	for _, remote := range []bool{true, false} {
+		offline.Store(!remote)
+		libraries := requestJSON(s.handleLibraries, "GET", "/api/libraries", "")
+		colls := requestJSON(s.handleCollections, "GET", "/api/collections", "")
+		if !strings.Contains(libraries.Body.String(), "Popular") || !strings.Contains(colls.Body.String(), "Favoritos") {
+			t.Fatalf("libraries=%s collections=%s", libraries.Body, colls.Body)
+		}
+	}
+	s.state = NewStateStore(s.state.dataDir, s.state.cacheDir)
+	for filter, want := range map[string]int{"libraryId=8": 1, "collectionId=6": 2, "collectionId=99": 0, "": 3} {
+		rec := requestJSON(s.handleLibrary, "GET", "/api/library?"+filter, "")
+		var page struct {
+			Items  []EnrichedBook
+			Online bool
+		}
+		if json.Unmarshal(rec.Body.Bytes(), &page) != nil || page.Online || len(page.Items) != want {
+			t.Fatalf("%s: %s", filter, rec.Body)
+		}
+	}
+	cfg := s.cfg.Get()
+	cfg.clearAuth()
+	cfg.APIKey = "bok_other"
+	cfg.verifyProgressOwner(7)
+	if err := s.cfg.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if res := requestJSON(s.handleCollections, "GET", "/api/collections", ""); strings.Contains(res.Body.String(), "Favoritos") {
+		t.Fatal("collections leaked across accounts")
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,8 @@ type Server struct {
 }
 
 type EnrichedBook struct {
+	LibraryID        int           `json:"libraryId,omitempty"`
+	CollectionIDs    []int         `json:"collectionIds,omitempty"`
 	Scope            string        `json:"scope,omitempty"`
 	Genres           []string      `json:"genres,omitempty"`
 	LocalOnly        bool          `json:"localOnly,omitempty"`
@@ -66,6 +69,7 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 
 func (s *Server) enrichCard(card BookCard, scope, filter string) EnrichedBook {
 	eb := EnrichedBook{
+		LibraryID: card.LibraryID, CollectionIDs: card.CollectionIDs,
 		Scope:       scope,
 		ID:          card.ID,
 		Genres:      card.Genres,
@@ -132,6 +136,7 @@ func (s *Server) enrichCard(card BookCard, scope, filter string) EnrichedBook {
 
 func (s *Server) localBookToEnriched(lb *LocalBook) EnrichedBook {
 	eb := EnrichedBook{
+		LibraryID: lb.LibraryID, CollectionIDs: lb.CollectionIDs,
 		Scope:       lb.ProgressScope,
 		ID:          lb.BookID,
 		Title:       lb.Title,
@@ -384,12 +389,17 @@ func (s *Server) handleReaderPrefs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLibraries(w http.ResponseWriter, r *http.Request) {
-	libs, err := s.client.ListLibraries()
-	if err != nil {
+	cfg := s.cfg.Get()
+	libs, err := catalogList(s, cfg, "libraries", s.client.ListLibraries)
+	if !s.cfg.Get().sameAuthSession(cfg) {
+		writeErr(w, 409, "Cambió la cuenta")
+		return
+	}
+	if err != nil && libs == nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": libs})
+	writeJSON(w, 200, map[string]any{"items": libs, "online": err == nil})
 }
 
 func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
@@ -409,12 +419,12 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		s.state.SaveLibraryCache(scope, page)
 	}
 
-	var libs []LibraryItem
-	if online {
-		if l, lerr := s.client.ListLibraries(); lerr == nil {
-			libs = l
+	libs, _ := catalogList(s, cfg, "libraries", func() ([]LibraryItem, error) {
+		if !online {
+			return nil, err
 		}
-	}
+		return s.client.ListLibraries()
+	})
 
 	if !s.cfg.Get().sameAuthSession(cfg) {
 		writeErr(w, 409, "Cambió la cuenta")
@@ -453,6 +463,11 @@ func (s *Server) handleHome(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// In offline mode, make the first visible actions work without a network.
+	if !online && len(locals) > 0 {
+		recent = nil
+		page = nil
+	}
 	// Merge locally opened books first (unless marked read on server)
 	for _, lb := range locals {
 		if lb.LastOpenedAt.IsZero() {
@@ -595,6 +610,9 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		sortLocalBooks(locals, sortField, sortDir)
 		items := make([]EnrichedBook, 0, len(locals))
 		for _, lb := range locals {
+			if libID > 0 && lb.LibraryID != libID || collID > 0 && !slices.Contains(lb.CollectionIDs, collID) {
+				continue
+			}
 			if formatFilter != "" && lb.Format != formatFilter {
 				continue
 			}
@@ -629,8 +647,15 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 		if formatFilter != "" && eb.Format != formatFilter {
 			continue
 		}
+		if eb.LibraryID == 0 && libID > 0 {
+			eb.LibraryID = libID
+		}
+		if collID > 0 && !slices.Contains(eb.CollectionIDs, collID) {
+			eb.CollectionIDs = append(eb.CollectionIDs, collID)
+		}
 		items = append(items, eb)
 	}
+	s.state.rememberMembership(scope, items, false)
 	go PrefetchCovers(s.client, s.state, cfg, items)
 	writeJSON(w, 200, map[string]any{
 		"online": true,
@@ -642,12 +667,17 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCollections(w http.ResponseWriter, r *http.Request) {
-	colls, err := s.client.ListCollections()
-	if err != nil {
+	cfg := s.cfg.Get()
+	colls, err := catalogList(s, cfg, "collections", s.client.ListCollections)
+	if !s.cfg.Get().sameAuthSession(cfg) {
+		writeErr(w, 409, "Cambió la cuenta")
+		return
+	}
+	if err != nil && colls == nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"items": colls})
+	writeJSON(w, 200, map[string]any{"items": colls, "online": err == nil})
 }
 
 func (s *Server) handleDownloads(w http.ResponseWriter, r *http.Request) {
@@ -688,14 +718,8 @@ func (s *Server) handleBookDetail(w http.ResponseWriter, r *http.Request, bookID
 		writeErr(w, 502, err.Error())
 		return
 	}
-	// Extract summary fields into EnrichedBook too
-	raw, _ := json.Marshal(detail)
-	var card BookCard
-	_ = json.Unmarshal(raw, &card)
-	eb := s.enrichCard(card, scope, "")
-	if desc, ok := detail["description"].(string); ok {
-		eb.Description = desc
-	}
+	eb := s.enrichCard(*detail, scope, "")
+	s.state.rememberMembership(scope, []EnrichedBook{eb}, true)
 	writeJSON(w, 200, map[string]any{
 		"online": true,
 		"book":   eb,
@@ -786,15 +810,17 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Scope       string   `json:"scope"`
-		BookID      int      `json:"bookId"`
-		FileID      int      `json:"fileId"`
-		Format      string   `json:"format"`
-		Title       string   `json:"title"`
-		Authors     []string `json:"authors"`
-		SeriesName  string   `json:"seriesName"`
-		SeriesIndex any      `json:"seriesIndex"`
-		HasCover    bool     `json:"hasCover"`
+		LibraryID     int      `json:"libraryId,omitempty"`
+		CollectionIDs []int    `json:"collectionIds,omitempty"`
+		Scope         string   `json:"scope"`
+		BookID        int      `json:"bookId"`
+		FileID        int      `json:"fileId"`
+		Format        string   `json:"format"`
+		Title         string   `json:"title"`
+		Authors       []string `json:"authors"`
+		SeriesName    string   `json:"seriesName"`
+		SeriesIndex   any      `json:"seriesIndex"`
+		HasCover      bool     `json:"hasCover"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "JSON inválido")
@@ -889,6 +915,7 @@ func (s *Server) handleDownloadStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.state.PutLocalBook(&LocalBook{
+			LibraryID: req.LibraryID, CollectionIDs: req.CollectionIDs,
 			ProgressScope: scope,
 			BookID:        req.BookID,
 			FileID:        req.FileID,

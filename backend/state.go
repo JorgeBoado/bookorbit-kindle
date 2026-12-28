@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
 
 type LocalBook struct {
+	LibraryID     int       `json:"libraryId,omitempty"`
+	CollectionIDs []int     `json:"collectionIds,omitempty"`
 	LinkedLegacy  bool      `json:"linkedLegacy,omitempty"`
 	ProgressScope string    `json:"progressScope,omitempty"`
 	BookID        int       `json:"bookId"`
@@ -465,4 +468,70 @@ func (s *StateStore) catalogBooks(scope string) []*LocalBook {
 func (s *StateStore) ClearEphemeralCache() error {
 	// The PDF renderer owns this subdirectory only.
 	return os.RemoveAll(filepath.Join(s.cacheDir, "pdf"))
+}
+
+// Keep memberships learned while online for old downloads as well. A
+// collection query proves one membership, only a full detail replaces the set.
+func (s *StateStore) rememberMembership(scope string, items []EnrichedBook, full bool) {
+	if scope == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := map[string]*LocalBook{}
+	for _, item := range items {
+		key := keyFor(item.FileID)
+		book := s.state.Books[key]
+		if book == nil || book.BookID != item.ID || book.ProgressScope != scope {
+			continue
+		}
+		next := *book
+		if item.LibraryID > 0 {
+			next.LibraryID = item.LibraryID
+		}
+		if full && item.CollectionIDs != nil {
+			next.CollectionIDs = slices.Clone(item.CollectionIDs)
+		} else {
+			for _, id := range item.CollectionIDs {
+				if !slices.Contains(next.CollectionIDs, id) {
+					next.CollectionIDs = append(slices.Clone(next.CollectionIDs), id)
+				}
+			}
+		}
+		if next.LibraryID != book.LibraryID || !slices.Equal(next.CollectionIDs, book.CollectionIDs) {
+			if previous[key] == nil {
+				previous[key] = book
+			}
+			s.state.Books[key] = &next
+		}
+	}
+	if len(previous) > 0 && s.saveLocked() != nil {
+		for key, book := range previous {
+			s.state.Books[key] = book
+		}
+	}
+}
+
+// Only the last verified list for this server and user may be reused offline.
+func catalogList[T any](server *Server, cfg Config, name string, fetch func() ([]T, error)) ([]T, error) {
+	s, scope := server.state, cfg.progressScope()
+	items, err := fetch()
+	if !server.cfg.Get().sameAuthSession(cfg) {
+		return nil, errors.New("cambió la cuenta")
+	}
+	if scope == "" {
+		return items, err
+	}
+	path := filepath.Join(s.dataDir, name+"-"+scope+".json")
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if err == nil {
+		_ = atomicWriteJSON(path, items)
+		return items, nil
+	}
+	var saved []T
+	if readReadingFile(path, &saved) != nil {
+		return nil, err
+	}
+	return saved, err
 }
