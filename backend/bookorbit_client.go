@@ -11,7 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+
 	"net/http"
 	"os"
 	"path/filepath"
@@ -196,20 +196,23 @@ func applyAuth(req *http.Request, cfg Config) error {
 	return errors.New("sin sesión iniciada")
 }
 
-func (c *BookOrbitClient) tryRefreshToken(expected Config) (Config, bool) {
+var errSessionRejected = errors.New("HTTP 401: sesión expirada o credenciales inválidas")
+var errRefreshUnavailable = errors.New("no se pudo renovar la sesión con el servidor")
+
+func (c *BookOrbitClient) tryRefreshToken(expected Config) (Config, error) {
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
 
 	cfg := c.cfgStore.Get()
 	// A failed request must never refresh or retry under a newly selected account.
 	if !cfg.sameAuthSession(expected) || cfg.AuthMode == "apikey" {
-		return Config{}, false
+		return Config{}, errSessionRejected
 	}
 	if cfg.AccessToken != "" && cfg.AccessToken != expected.AccessToken {
-		return cfg, true
+		return cfg, nil
 	}
 	if cfg.RefreshToken == "" || cfg.ServerURL == "" {
-		return Config{}, false
+		return Config{}, errSessionRejected
 	}
 	// RefreshDto strictly accepts only { "refreshToken": "..." }
 	body, _ := json.Marshal(map[string]string{
@@ -217,24 +220,27 @@ func (c *BookOrbitClient) tryRefreshToken(expected Config) (Config, bool) {
 	})
 	req, err := http.NewRequest("POST", cfg.ServerURL+"/api/v1/auth/refresh", bytes.NewReader(body))
 	if err != nil {
-		return Config{}, false
+		return Config{}, errRefreshUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		log.Printf("auth refresh network error: %v", err)
-		return Config{}, false
+		return Config{}, errRefreshUnavailable
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if resp.StatusCode == http.StatusUnauthorized {
+		return Config{}, errSessionRejected
+	}
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		log.Printf("auth refresh failed HTTP %d", resp.StatusCode)
-		return Config{}, false
+		return Config{}, fmt.Errorf("%w (HTTP %d)", errRefreshUnavailable, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return Config{}, errRefreshUnavailable
 	}
 	var lr LoginResponse
 	if err := json.Unmarshal(raw, &lr); err != nil || lr.AccessToken == "" {
-		log.Printf("auth refresh decode error: %v", err)
-		return Config{}, false
+		return Config{}, errRefreshUnavailable
 	}
 	changed, err := c.cfgStore.Mutate(func(current *Config) bool {
 		if !current.sameAuthSession(cfg) || current.authBinding() != cfg.authBinding() {
@@ -251,10 +257,13 @@ func (c *BookOrbitClient) tryRefreshToken(expected Config) (Config, bool) {
 		cfg = *current
 		return true
 	})
-	if err != nil || !changed {
-		return Config{}, false
+	if err != nil {
+		return Config{}, errors.New("no se pudo guardar la sesión renovada")
 	}
-	return cfg, true
+	if !changed {
+		return Config{}, errSessionRejected
+	}
+	return cfg, nil
 }
 
 // Only use exp to schedule refresh. The server verifies credentials.
@@ -279,9 +288,16 @@ func (c *BookOrbitClient) doJSON(method, path string, reqBody any, out any) erro
 	if cfg.ServerURL == "" {
 		return errors.New("serverUrl no configurado")
 	}
+	var refreshErr error
 	if needsRefresh(cfg) {
-		if updated, ok := c.tryRefreshToken(cfg); ok {
+		updated, err := c.tryRefreshToken(cfg)
+		if err == nil {
 			cfg = updated
+		} else if cfg.AccessToken == "" {
+			return err
+		} else {
+			// A proactive refresh may fail while the access token still works.
+			refreshErr = err
 		}
 	}
 	var err error
@@ -319,14 +335,16 @@ func (c *BookOrbitClient) doJSON(method, path string, reqBody any, out any) erro
 	}
 	if resp.StatusCode == 401 {
 		resp.Body.Close()
-		if updated, ok := c.tryRefreshToken(cfg); ok {
-			cfg = updated
-			resp, err = attempt()
-			if err != nil {
-				return err
-			}
-		} else {
-			return errors.New("HTTP 401: sesión expirada o credenciales inválidas")
+		if refreshErr != nil {
+			return refreshErr
+		}
+		cfg, err = c.tryRefreshToken(cfg)
+		if err != nil {
+			return err
+		}
+		resp, err = attempt()
+		if err != nil {
+			return err
 		}
 	}
 	defer resp.Body.Close()
@@ -560,7 +578,7 @@ func (c *BookOrbitClient) FetchCoverBytes(bookID int) ([]byte, string, error) {
 	b, ct, code, usedToken, err := tryPath(fmt.Sprintf("/api/v1/books/%d/thumbnail", bookID))
 	if code == 401 {
 		cfg.AccessToken = usedToken
-		if fresh, ok := c.tryRefreshToken(cfg); ok {
+		if fresh, refreshErr := c.tryRefreshToken(cfg); refreshErr == nil {
 			cfg = fresh
 			b, ct, code, _, err = tryPath(fmt.Sprintf("/api/v1/books/%d/thumbnail", bookID))
 		}
@@ -601,7 +619,7 @@ func (c *BookOrbitClient) FetchFullCoverBytes(bookID int) ([]byte, error) {
 	b, code, usedToken, err := tryPath(fmt.Sprintf("/api/v1/books/%d/cover", bookID))
 	if code == 401 {
 		cfg.AccessToken = usedToken
-		if fresh, ok := c.tryRefreshToken(cfg); ok {
+		if fresh, refreshErr := c.tryRefreshToken(cfg); refreshErr == nil {
 			cfg = fresh
 			b, code, _, err = tryPath(fmt.Sprintf("/api/v1/books/%d/cover", bookID))
 		}
@@ -636,14 +654,14 @@ func (c *BookOrbitClient) openDownload(cfg Config, fileID int) (*http.Response, 
 	if resp.StatusCode == 401 {
 		resp.Body.Close()
 		cfg.AccessToken = usedToken
-		if fresh, ok := c.tryRefreshToken(cfg); ok {
+		if fresh, refreshErr := c.tryRefreshToken(cfg); refreshErr == nil {
 			cfg = fresh
 			resp, _, err = attempt()
 			if err != nil {
 				return nil, err
 			}
 		} else {
-			return nil, errors.New("HTTP 401 al descargar archivo")
+			return nil, refreshErr
 		}
 	}
 	if resp.StatusCode != 200 {
