@@ -591,7 +591,7 @@ func (c *BookOrbitClient) GetBookDetail(bookID int) (*BookCard, error) {
 		return nil, err
 	}
 	card := detail.BookCard
-	if card.ID <= 0 {
+	if card.ID <= 0 || card.ID != bookID {
 		return nil, errors.New("ficha de libro incompleta")
 	}
 	card.HasCover = card.HasCover || detail.CoverSource != ""
