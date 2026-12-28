@@ -99,3 +99,9 @@ console.log("EPUB: exact location, reflow, legacy fallback and encoded fragments
 assert.equal(reader.findAnchor(root,"KlMn"),"/4/1:10");
 assert.equal(reader.findAnchor(root,".*"),"");
 console.log("Search resolves a literal query to a text position OK");
+reader.state.meta = {linearCount:3,spine:[{cfiStep:2},{cfiStep:6},{cfiStep:10},{cfiStep:4}]};
+reader.layout(0.5, false);
+assert.match(reader.buildCFI(), /^epubcfi\(\/6\/10!/);
+assert.equal(reader.pathForCFI("epubcfi(/6/10[ch3]!/4/4/1:21)",2),"/4/1:21");
+assert.equal(reader.pathForCFI("epubcfi(/6/6[ch3]!/4/4/1:21)",2),"");
+console.log("CFI steps follow the original OPF across skipped entries and notes");

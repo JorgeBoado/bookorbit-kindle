@@ -32,12 +32,16 @@ const chapter = {
   spineCount: 2,
   title: "Capítulo inicial",
   html:
-    '<p><a data-epub-spine="1">Ir a las notas</a></p>' +
+    '<p><a href="#" data-epub-spine="1"><em>Ir a las notas</em></a></p>' +
     "<p>Texto para el lector de prueba. Un lugar de la Mancha.</p>".repeat(90),
 };
 const replies = {
   "/api/local/101/epub/meta": {
-    meta: { spine: [{}, {}], toc: [{ spineIndex: 1, title: "Notas" }] },
+    meta: {
+      linearCount: 1,
+      spine: [{ cfiStep: 4 }, { cfiStep: 2 }],
+      toc: [{ spineIndex: 1, title: "Notas" }],
+    },
   },
   "/api/local/101/epub/chapter/0": chapter,
   "/api/local/101/epub/chapter/1": {
@@ -205,8 +209,27 @@ async function run() {
       ]) {
         await page.locator(".book-tile").nth(index).click();
         await page.click("#detail-primary-btn");
-        if (mode === "epub") await page.waitForSelector("#epub-columns a");
-        else await page.waitForSelector("#pdf-img[src]");
+        if (mode === "epub") {
+          const note = page.locator("#epub-columns a em");
+          await note.waitFor();
+          const rect = await note.boundingBox();
+          await page.mouse.click(rect.x + 8, rect.y + rect.height / 2);
+          await page.waitForSelector("#epub-columns:has-text('Nota final')");
+          await page.click("#epub-tap-center");
+          await page.click("#epub-sync-btn");
+          const sent = page.waitForRequest((r) =>
+            r.url().includes("/api/sync/progress"),
+          );
+          await page.click("#syncNow");
+          const progress = (await sent).postDataJSON();
+          assert.equal(progress.chapterIndex, 0);
+          assert.equal(progress.percentage, 0);
+          assert.ok(progress.cfi.includes("/6/4!"), progress.cfi);
+          await page.click("#epub-tap-center");
+          await page.click("#epub-sync-btn");
+          await page.click("#jump");
+          await note.waitFor();
+        } else await page.waitForSelector("#pdf-img[src]");
         await page.click("#" + mode + "-tap-right");
         await page.click("#" + mode + "-tap-center");
         await page.waitForSelector("#" + mode + "-back-btn");
